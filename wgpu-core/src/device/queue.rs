@@ -659,7 +659,7 @@ impl Queue {
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
-        let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
+        let mut staging_buffer = StagingBuffer::new_sliced(&self.device, data_size)?;
 
         let staging_buffer = {
             profiling::scope!("copy");
@@ -696,7 +696,8 @@ impl Queue {
 
         self.device.check_is_valid()?;
 
-        let staging_buffer = StagingBuffer::new(&self.device, buffer_size)?;
+        // Consumed only by `write_staging_buffer`, which copies from its offset.
+        let staging_buffer = StagingBuffer::new_sliced(&self.device, buffer_size)?;
         let ptr = unsafe { staging_buffer.ptr() };
 
         Ok((staging_buffer, ptr))
@@ -817,7 +818,7 @@ impl Queue {
         self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
 
         let region = hal::BufferCopy {
-            src_offset: 0,
+            src_offset: staging_buffer.offset(),
             dst_offset: buffer_offset,
             size: staging_buffer.size,
         };
