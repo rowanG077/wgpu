@@ -616,17 +616,18 @@ impl Device {
         let queue = self.get_queue().unwrap();
         let mut pending_writes = queue.pending_writes.lock();
 
+        // RESONANCE_PATCH: through `activate`, which records queued buffer
+        // writes first, rather than the encoder directly.
+        let encoder = pending_writes.activate();
         unsafe {
-            pending_writes
-                .command_encoder
-                .transition_buffers(&[hal::BufferBarrier {
-                    buffer: params_buffer,
-                    usage: hal::StateTransition {
-                        from: wgt::BufferUses::MAP_WRITE,
-                        to: wgt::BufferUses::COPY_DST,
-                    },
-                }]);
-            pending_writes.command_encoder.copy_buffer_to_buffer(
+            encoder.transition_buffers(&[hal::BufferBarrier {
+                buffer: params_buffer,
+                usage: hal::StateTransition {
+                    from: wgt::BufferUses::MAP_WRITE,
+                    to: wgt::BufferUses::COPY_DST,
+                },
+            }]);
+            encoder.copy_buffer_to_buffer(
                 staging_buffer.raw(),
                 params_buffer,
                 &[hal::BufferCopy {
@@ -635,17 +636,15 @@ impl Device {
                     size: staging_buffer.size,
                 }],
             );
-            pending_writes.consume(staging_buffer);
-            pending_writes
-                .command_encoder
-                .transition_buffers(&[hal::BufferBarrier {
-                    buffer: params_buffer,
-                    usage: hal::StateTransition {
-                        from: wgt::BufferUses::COPY_DST,
-                        to: wgt::BufferUses::UNIFORM,
-                    },
-                }]);
+            encoder.transition_buffers(&[hal::BufferBarrier {
+                buffer: params_buffer,
+                usage: hal::StateTransition {
+                    from: wgt::BufferUses::COPY_DST,
+                    to: wgt::BufferUses::UNIFORM,
+                },
+            }]);
         }
+        pending_writes.consume(staging_buffer);
 
         Ok(())
     }

@@ -1,6 +1,5 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
-    iter,
     mem::{self, ManuallyDrop},
     num::NonZeroU64,
     ptr::NonNull,
@@ -43,7 +42,7 @@ use crate::{
     scratch::ScratchBuffer,
     snatch::{SnatchGuard, Snatchable},
     track::{self, Tracker, TrackerIndex},
-    FastHashMap, SubmissionIndex,
+    FastHashMap, FastHashSet, SubmissionIndex,
 };
 use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
@@ -396,6 +395,67 @@ pub(crate) struct PendingWrites {
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
     copied_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
     instance_flags: wgt::InstanceFlags,
+    /// Buffer writes waiting to be recorded; see
+    /// [`PendingWrites::defer_buffer_copy`].
+    deferred: DeferredCopies,
+}
+
+/// Buffer copies queued by [`PendingWrites::defer_buffer_copy`], recorded as
+/// one barrier followed by every copy.
+///
+/// Recording each `Queue::write_buffer` as a barrier and a copy of its own
+/// costs a pipeline barrier per write. Drivers that implement copies with
+/// compute dispatches pay for each barrier with a new compute batch: on
+/// Honeykrisp every barrier ends the batch and the next copy starts one with a
+/// 64 KiB control-stream allocation, so a frame of a few hundred small writes
+/// needs megabytes of command memory.
+///
+/// The batch holds raw HAL buffer pointers. They stay valid until the batch is
+/// recorded, which happens before the encoder is submitted or used for
+/// anything else:
+/// - staging buffers are consumed into `temp_resources` right after they are
+///   queued, and live until the submission completes;
+/// - destination buffers are held in `dst_buffers`, and `Buffer::destroy`
+///   hands the raw buffer of a buffer in `dst_buffers` to `temp_resources`
+///   instead of freeing it.
+///
+/// Both raw buffers are boxed or shared, so moving their owners does not move
+/// them.
+#[derive(Default)]
+struct DeferredCopies {
+    barriers: Vec<(
+        NonNull<dyn hal::DynBuffer>,
+        hal::StateTransition<wgt::BufferUses>,
+    )>,
+    copies: Vec<(
+        NonNull<dyn hal::DynBuffer>,
+        NonNull<dyn hal::DynBuffer>,
+        hal::BufferCopy,
+    )>,
+    /// Destination ranges written by the queued copies, by buffer address.
+    written: FastHashMap<usize, Vec<core::ops::Range<wgt::BufferAddress>>>,
+    /// Staging buffers already transitioned for this batch, by address.
+    staging: FastHashSet<usize>,
+    regions: Vec<hal::BufferCopy>,
+}
+
+impl core::fmt::Debug for DeferredCopies {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeferredCopies")
+            .field("barriers", &self.barriers.len())
+            .field("copies", &self.copies.len())
+            .finish()
+    }
+}
+
+// SAFETY: the pointers refer to HAL buffers, which are `Send + Sync`, and are
+// only dereferenced while the owning `PendingWrites` is locked.
+unsafe impl Send for DeferredCopies {}
+unsafe impl Sync for DeferredCopies {}
+
+fn buffer_address(buffer: &dyn hal::DynBuffer) -> usize {
+    let buffer: *const dyn hal::DynBuffer = buffer;
+    buffer.cast::<()>() as usize
 }
 
 impl PendingWrites {
@@ -411,6 +471,7 @@ impl PendingWrites {
             dst_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
             instance_flags,
+            deferred: DeferredCopies::default(),
         }
     }
 
@@ -453,6 +514,7 @@ impl PendingWrites {
         queue: &Queue,
     ) -> Result<Option<EncoderInFlight>, DeviceError> {
         if self.is_recording {
+            self.record_deferred();
             let pending_buffers = mem::take(&mut self.dst_buffers);
             let pending_textures = mem::take(&mut self.dst_textures);
             let pending_blas_s = mem::take(&mut self.copied_blas_s);
@@ -492,7 +554,15 @@ impl PendingWrites {
         }
     }
 
+    /// Return the encoder for recording, after recording the deferred copies
+    /// so that whatever is recorded next is ordered after them.
     pub fn activate(&mut self) -> &mut dyn hal::DynCommandEncoder {
+        self.begin();
+        self.record_deferred();
+        self.command_encoder.as_mut()
+    }
+
+    fn begin(&mut self) {
         if !self.is_recording {
             unsafe {
                 self.command_encoder
@@ -504,7 +574,99 @@ impl PendingWrites {
             }
             self.is_recording = true;
         }
-        self.command_encoder.as_mut()
+    }
+
+    /// Queue a copy from `src`, a mapped staging buffer, into `dst`, which the
+    /// device tracker has just moved to `COPY_DST` with `dst_transition`.
+    ///
+    /// Copies into disjoint ranges share one barrier. A copy that overlaps a
+    /// queued one records the queued batch first, keeping the writes ordered.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be consumed into this `PendingWrites` and `dst` must be in
+    /// its `dst_buffers`, so both outlive the batch; see [`DeferredCopies`].
+    unsafe fn defer_buffer_copy(
+        &mut self,
+        src: &dyn hal::DynBuffer,
+        dst: &dyn hal::DynBuffer,
+        dst_transition: Option<hal::StateTransition<wgt::BufferUses>>,
+        region: hal::BufferCopy,
+    ) {
+        self.begin();
+        let key = buffer_address(dst);
+        let range = region.dst_offset..region.dst_offset + region.size.get();
+        // A destination already in this batch can only have been moved from
+        // `COPY_DST` to `COPY_DST` since, a write-after-write barrier that the
+        // batch's own barrier covers when the ranges are disjoint.
+        let rewrite = dst_transition
+            .as_ref()
+            .is_none_or(|t| t.from == wgt::BufferUses::COPY_DST && t.to == t.from);
+        if self.deferred.written.get(&key).is_some_and(|ranges| {
+            !rewrite
+                || ranges
+                    .iter()
+                    .any(|r| r.start < range.end && range.start < r.end)
+        }) {
+            self.record_deferred();
+        }
+        let deferred = &mut self.deferred;
+        let written = deferred.written.entry(key).or_default();
+        if written.is_empty() {
+            if let Some(usage) = dst_transition {
+                deferred.barriers.push((NonNull::from(dst), usage));
+            }
+        }
+        written.push(range);
+        if deferred.staging.insert(buffer_address(src)) {
+            deferred.barriers.push((
+                NonNull::from(src),
+                hal::StateTransition {
+                    from: wgt::BufferUses::MAP_WRITE,
+                    to: wgt::BufferUses::COPY_SRC,
+                },
+            ));
+        }
+        deferred
+            .copies
+            .push((NonNull::from(src), NonNull::from(dst), region));
+    }
+
+    /// Record the deferred copies: their barriers, then the copies, merging
+    /// consecutive copies between the same pair of buffers.
+    fn record_deferred(&mut self) {
+        let deferred = &mut self.deferred;
+        if deferred.copies.is_empty() {
+            return;
+        }
+        debug_assert!(self.is_recording);
+        // SAFETY: see `DeferredCopies`; the buffers outlive the batch.
+        let barriers = deferred
+            .barriers
+            .drain(..)
+            .map(|(buffer, usage)| hal::BufferBarrier {
+                buffer: unsafe { buffer.as_ref() },
+                usage,
+            })
+            .collect::<Vec<_>>();
+        let encoder = self.command_encoder.as_mut();
+        unsafe { encoder.transition_buffers(&barriers) };
+        drop(barriers);
+        let mut copies = deferred.copies.drain(..).peekable();
+        while let Some((src, dst, region)) = copies.next() {
+            deferred.regions.clear();
+            deferred.regions.push(region);
+            while let Some((_, _, next)) = copies.next_if(|(s, d, _)| {
+                core::ptr::addr_eq(s.as_ptr(), src.as_ptr())
+                    && core::ptr::addr_eq(d.as_ptr(), dst.as_ptr())
+            }) {
+                deferred.regions.push(next);
+            }
+            unsafe { encoder.copy_buffer_to_buffer(src.as_ref(), dst.as_ref(), &deferred.regions) };
+        }
+        drop(copies);
+        deferred.written.clear();
+        deferred.staging.clear();
     }
 }
 
@@ -822,22 +984,14 @@ impl Queue {
             dst_offset: buffer_offset,
             size: staging_buffer.size,
         };
-        let barriers = iter::once(hal::BufferBarrier {
-            buffer: staging_buffer.raw(),
-            usage: hal::StateTransition {
-                from: wgt::BufferUses::MAP_WRITE,
-                to: wgt::BufferUses::COPY_SRC,
-            },
-        })
-        .chain(transition.map(|pending| pending.into_hal(&buffer, snatch_guard)))
-        .collect::<Vec<_>>();
-        let encoder = pending_writes.activate();
-        unsafe {
-            encoder.transition_buffers(&barriers);
-            encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
-        }
-
+        let dst_transition =
+            transition.map(|pending| pending.into_hal(&buffer, snatch_guard).usage);
         pending_writes.insert_buffer(&buffer);
+        // SAFETY: both callers consume `staging_buffer` into `pending_writes`,
+        // and `buffer` was just added to its destination buffers.
+        unsafe {
+            pending_writes.defer_buffer_copy(staging_buffer.raw(), dst_raw, dst_transition, region)
+        };
 
         // Ensure the overwritten bytes are marked as initialized so
         // they don't need to be nulled prior to mapping or binding.
@@ -1275,7 +1429,7 @@ impl Queue {
                 source,
                 dst_raw_webgl,
                 premultiplied_alpha,
-                iter::once(regions),
+                core::iter::once(regions),
             );
         }
 
