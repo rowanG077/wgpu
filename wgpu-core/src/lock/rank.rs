@@ -111,6 +111,7 @@ define_lock_ranks! {
         BUFFER_MAP_STATE,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
         HUB_OTHER,
@@ -126,6 +127,7 @@ define_lock_ranks! {
         BUFFER_BIND_GROUPS,
         BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
         HUB_OTHER,
@@ -139,6 +141,7 @@ define_lock_ranks! {
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         QUEUE_PENDING_WRITES,
         QUEUE_LIFE_TRACKER,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
@@ -163,6 +166,7 @@ define_lock_ranks! {
         BUFFER_MAP_STATE,
         BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
         DEVICE_TRACE,
@@ -203,6 +207,7 @@ define_lock_ranks! {
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
+    rank DEVICE_STAGING_POOL "Device::staging_pool" followed by { }
     rank HUB_EXTERNAL_TEXTURES "Hub::external_textures" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }
