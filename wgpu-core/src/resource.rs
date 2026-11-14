@@ -1494,13 +1494,193 @@ unsafe impl Sync for StagingBuffer {}
 /// [`Device::pending_writes`]: crate::device::Device
 #[derive(Debug)]
 pub struct StagingBuffer {
-    raw: Box<dyn hal::DynBuffer>,
-    /// The size of `raw`: at least `size`, rounded up to the pool's size class.
-    capacity: wgt::BufferAddress,
+    raw: StagingRaw,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
     is_coherent: bool,
     ptr: NonNull<u8>,
+}
+
+/// The HAL buffer behind a staging buffer.
+#[derive(Debug)]
+enum StagingRaw {
+    /// A buffer of its own. `capacity` is the size of the HAL buffer: at least
+    /// the staging size, rounded up to the pool's size class.
+    Owned {
+        raw: Box<dyn hal::DynBuffer>,
+        capacity: wgt::BufferAddress,
+    },
+    /// A slice of a shared, persistently mapped chunk.
+    Belt {
+        chunk: Arc<StagingChunk>,
+        offset: wgt::BufferAddress,
+    },
+}
+impl StagingRaw {
+    fn raw(&self) -> &dyn hal::DynBuffer {
+        match self {
+            Self::Owned { raw, .. } => raw.as_ref(),
+            Self::Belt { chunk, .. } => chunk.raw.as_ref(),
+        }
+    }
+    fn offset(&self) -> wgt::BufferAddress {
+        match self {
+            Self::Owned { .. } => 0,
+            Self::Belt { offset, .. } => *offset,
+        }
+    }
+}
+
+/// Small uploads are bump-allocated from shared staging chunks.
+///
+/// Even with [`StagingBufferPool`], every small `write_buffer` maps and unmaps
+/// a HAL buffer of its own, and bursts of uploads while earlier frames are in
+/// flight still create new ones. A chunk is mapped once and handed out in
+/// aligned slices; it returns to the belt's free list when the last submission
+/// that read one of its slices has completed and it is no longer current.
+pub(crate) struct StagingBelt {
+    inner: Mutex<StagingBeltInner>,
+}
+
+struct StagingBeltInner {
+    /// The chunk slices are taken from, and the first free byte in it.
+    current: Option<(Arc<StagingChunk>, wgt::BufferAddress)>,
+    free: Vec<FreeChunk>,
+}
+
+struct FreeChunk {
+    raw: Box<dyn hal::DynBuffer>,
+    ptr: NonNull<u8>,
+    is_coherent: bool,
+}
+
+pub(crate) struct StagingChunk {
+    raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
+    ptr: NonNull<u8>,
+    is_coherent: bool,
+    belt: Arc<StagingBelt>,
+}
+
+impl fmt::Debug for StagingChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagingChunk").finish_non_exhaustive()
+    }
+}
+
+#[cfg(send_sync)]
+unsafe impl Send for StagingChunk {}
+#[cfg(send_sync)]
+unsafe impl Sync for StagingChunk {}
+#[cfg(send_sync)]
+unsafe impl Send for FreeChunk {}
+#[cfg(send_sync)]
+unsafe impl Sync for FreeChunk {}
+
+impl Drop for StagingChunk {
+    fn drop(&mut self) {
+        // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
+        let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
+        // Every submission that read a slice has completed; keep it mapped.
+        self.belt.inner.lock().free.push(FreeChunk {
+            raw,
+            ptr: self.ptr,
+            is_coherent: self.is_coherent,
+        });
+    }
+}
+
+impl StagingBelt {
+    const CHUNK_SIZE: wgt::BufferAddress = 4 << 20;
+    /// Larger uploads keep a pooled buffer of their own.
+    const MAX_SLICE: wgt::BufferAddress = 64 << 10;
+    /// Slice alignment; covers every copy offset requirement.
+    const ALIGNMENT: wgt::BufferAddress = 256;
+
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(
+                rank::DEVICE_STAGING_POOL,
+                StagingBeltInner {
+                    current: None,
+                    free: Vec::new(),
+                },
+            ),
+        })
+    }
+
+    /// A slice of `size` bytes, or `None` when the upload should not share a chunk.
+    fn allocate(
+        self: &Arc<Self>,
+        device: &Device,
+        size: wgt::BufferAddress,
+    ) -> Result<Option<(Arc<StagingChunk>, wgt::BufferAddress)>, DeviceError> {
+        if size > Self::MAX_SLICE {
+            return Ok(None);
+        }
+        let size = size.next_multiple_of(Self::ALIGNMENT);
+        let (free, retired) = {
+            let mut inner = self.inner.lock();
+            if let Some((chunk, cursor)) = &mut inner.current {
+                if *cursor + size <= Self::CHUNK_SIZE {
+                    let offset = *cursor;
+                    *cursor += size;
+                    return Ok(Some((chunk.clone(), offset)));
+                }
+            }
+            (inner.free.pop(), inner.current.take())
+        };
+        // The retired chunk may be the last reference: drop it unlocked.
+        drop(retired);
+        let free = match free {
+            Some(free) => free,
+            None => {
+                let desc = hal::BufferDescriptor {
+                    label: hal_label(Some("(wgpu internal) Staging belt"), device.instance_flags),
+                    size: Self::CHUNK_SIZE,
+                    usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
+                    memory_flags: hal::MemoryFlags::empty(),
+                };
+                let (raw, _) = unsafe { device.raw().create_buffer(&desc) }
+                    .map_err(|e| device.handle_hal_error(e))?;
+                let mapping =
+                    match unsafe { device.raw().map_buffer(raw.as_ref(), 0..Self::CHUNK_SIZE) } {
+                        Ok(mapping) => mapping,
+                        Err(e) => {
+                            unsafe { device.raw().destroy_buffer(raw) };
+                            return Err(device.handle_hal_error(e));
+                        }
+                    };
+                FreeChunk {
+                    raw,
+                    ptr: mapping.ptr,
+                    is_coherent: mapping.is_coherent,
+                }
+            }
+        };
+        let chunk = Arc::new(StagingChunk {
+            raw: ManuallyDrop::new(free.raw),
+            ptr: free.ptr,
+            is_coherent: free.is_coherent,
+            belt: self.clone(),
+        });
+        let replaced = self.inner.lock().current.replace((chunk.clone(), size));
+        drop(replaced);
+        Ok(Some((chunk, 0)))
+    }
+
+    /// Destroy the free chunks. Called when the device is dropped, after every
+    /// submission that could reference a slice has completed.
+    pub(crate) fn clear(&self, device: &dyn hal::DynDevice) {
+        let current = self.inner.lock().current.take();
+        drop(current);
+        let free = mem::take(&mut self.inner.lock().free);
+        for chunk in free {
+            unsafe {
+                device.unmap_buffer(chunk.raw.as_ref());
+                device.destroy_buffer(chunk.raw);
+            }
+        }
+    }
 }
 
 /// Recycles the HAL buffers behind [`StagingBuffer`]s.
@@ -1656,6 +1836,26 @@ impl StagingBufferPool {
 }
 
 impl StagingBuffer {
+    /// A staging buffer that may be a slice of a shared chunk. Only uploads
+    /// copied with [`FlushedStagingBuffer::offset`] may use one.
+    pub(crate) fn new_sliced(
+        device: &Arc<Device>,
+        size: wgt::BufferSize,
+    ) -> Result<Self, DeviceError> {
+        let Some((chunk, offset)) = device.staging_belt.allocate(device, size.get())? else {
+            return Self::new(device, size);
+        };
+        // SAFETY: the slice lies within the mapped chunk.
+        let ptr = unsafe { NonNull::new_unchecked(chunk.ptr.as_ptr().add(offset as usize)) };
+        Ok(StagingBuffer {
+            is_coherent: chunk.is_coherent,
+            raw: StagingRaw::Belt { chunk, offset },
+            device: device.clone(),
+            size,
+            ptr,
+        })
+    }
+
     pub(crate) fn new(device: &Arc<Device>, size: wgt::BufferSize) -> Result<Self, DeviceError> {
         profiling::scope!("StagingBuffer::new");
         let class = device.staging_pool.class(size.get());
@@ -1684,8 +1884,7 @@ impl StagingBuffer {
         };
 
         let staging_buffer = StagingBuffer {
-            raw,
-            capacity,
+            raw: StagingRaw::Owned { raw, capacity },
             device: device.clone(),
             size,
             is_coherent: mapping.is_coherent,
@@ -1778,25 +1977,24 @@ impl StagingBuffer {
 
     pub(crate) fn flush(self) -> FlushedStagingBuffer {
         let device = self.device.raw();
+        let offset = self.raw.offset();
         if !self.is_coherent {
             #[allow(clippy::single_range_in_vec_init)]
             unsafe {
-                device.flush_mapped_ranges(self.raw.as_ref(), &[0..self.size.get()])
+                device.flush_mapped_ranges(self.raw.raw(), &[offset..offset + self.size.get()])
             };
         }
-        unsafe { device.unmap_buffer(self.raw.as_ref()) };
+        // A shared chunk stays mapped for its other slices.
+        if let StagingRaw::Owned { raw, .. } = &self.raw {
+            unsafe { device.unmap_buffer(raw.as_ref()) };
+        }
 
         let StagingBuffer {
-            raw,
-            capacity,
-            device,
-            size,
-            ..
+            raw, device, size, ..
         } = self;
 
         FlushedStagingBuffer {
-            raw: ManuallyDrop::new(raw),
-            capacity,
+            raw: Some(raw),
             device,
             size,
         }
@@ -1804,8 +2002,14 @@ impl StagingBuffer {
 
     pub(crate) fn dispose(self) {
         let device = self.device.raw();
-        unsafe { device.unmap_buffer(self.raw.as_ref()) };
-        unsafe { device.destroy_buffer(self.raw) };
+        match self.raw {
+            StagingRaw::Owned { raw, .. } => {
+                unsafe { device.unmap_buffer(raw.as_ref()) };
+                unsafe { device.destroy_buffer(raw) };
+            }
+            // Never submitted; the chunk returns to its belt with its last slice.
+            StagingRaw::Belt { .. } => {}
+        }
     }
 }
 
@@ -1814,27 +2018,35 @@ crate::impl_storage_item!(StagingBuffer);
 
 #[derive(Debug)]
 pub struct FlushedStagingBuffer {
-    raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
-    capacity: wgt::BufferAddress,
+    /// Always `Some` until dropped.
+    raw: Option<StagingRaw>,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
 }
 
 impl FlushedStagingBuffer {
     pub(crate) fn raw(&self) -> &dyn hal::DynBuffer {
-        self.raw.as_ref()
+        self.raw.as_ref().unwrap().raw()
+    }
+    /// Where the data starts in [`Self::raw`].
+    pub(crate) fn offset(&self) -> wgt::BufferAddress {
+        self.raw.as_ref().unwrap().offset()
     }
 }
 
 impl Drop for FlushedStagingBuffer {
     fn drop(&mut self) {
         resource_log!("Recycle raw StagingBuffer");
-        // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
-        let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
         // The submission that read this buffer has completed, or never happened.
-        self.device
-            .staging_pool
-            .release(self.device.raw(), raw, self.capacity);
+        match self.raw.take() {
+            Some(StagingRaw::Owned { raw, capacity }) => {
+                self.device
+                    .staging_pool
+                    .release(self.device.raw(), raw, capacity)
+            }
+            // The chunk returns to its belt with its last slice.
+            Some(StagingRaw::Belt { .. }) | None => {}
+        }
     }
 }
 

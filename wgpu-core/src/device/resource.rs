@@ -305,6 +305,7 @@ pub struct Device {
     pub(crate) usage_scopes: UsageScopePool,
     /// Completed staging buffers kept for later uploads.
     pub(crate) staging_pool: resource::StagingBufferPool,
+    pub(crate) staging_belt: Arc<resource::StagingBelt>,
     pub(crate) indirect_validation: Option<crate::indirect_validation::IndirectValidation>,
     // Optional so that we can late-initialize this after the queue is created.
     pub(crate) timestamp_normalizer: OnceCell<crate::timestamp_normalization::TimestampNormalizer>,
@@ -364,6 +365,7 @@ const _: () = {
             deferred_buffer_map_pending_closures,
             usage_scopes,
             staging_pool,
+            staging_belt,
             indirect_validation,
             timestamp_normalizer,
             default_external_texture_params_buffer,
@@ -398,6 +400,7 @@ const _: () = {
         _check_bound(deferred_buffer_map_pending_closures);
         _check_bound(usage_scopes);
         _check_bound(staging_pool);
+        _check_bound(staging_belt);
         _check_bound(indirect_validation);
         _check_bound(timestamp_normalizer);
         _check_bound(default_external_texture_params_buffer);
@@ -449,6 +452,7 @@ impl Drop for Device {
             timestamp_normalizer.dispose(self.raw.as_ref());
         }
         self.staging_pool.clear(self.raw.as_ref());
+        self.staging_belt.clear(self.raw.as_ref());
         unsafe {
             self.raw.destroy_buffer(zero_buffer);
             self.raw.destroy_bind_group_layout(empty_bgl);
@@ -733,6 +737,7 @@ impl Device {
                 deferred_destroy: Mutex::new(rank::DEVICE_DEFERRED_DESTROY, Vec::new()),
                 usage_scopes: Mutex::new(rank::DEVICE_USAGE_SCOPES, Default::default()),
                 staging_pool: resource::StagingBufferPool::new(),
+                staging_belt: resource::StagingBelt::new(),
                 timestamp_normalizer: OnceCell::new(),
                 indirect_validation,
                 deferred_buffer_map_pending_closures: DeferredBufferMapPendingClosures::new(),

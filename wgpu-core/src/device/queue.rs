@@ -42,7 +42,7 @@ use crate::{
     scratch::ScratchBuffer,
     snatch::{SnatchGuard, Snatchable},
     track::{self, Tracker, TrackerIndex},
-    FastHashMap, LabelHelpers, SubmissionIndex,
+    FastHashMap, FastHashSet, LabelHelpers, SubmissionIndex,
 };
 use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
@@ -575,8 +575,13 @@ impl PendingWrites {
         let staging_buffers = mem::take(&mut self.hoisted_staging_buffers);
         let buffer_barriers = mem::take(&mut self.hoisted_buffer_barriers);
 
+        // Slices of one staging belt chunk share its buffer; transition it once.
+        let mut staged = FastHashSet::default();
         let barriers = staging_buffers
             .iter()
+            .filter(|staging_buffer| {
+                staged.insert(core::ptr::from_ref(staging_buffer.raw()).cast::<()>())
+            })
             .map(|staging_buffer| hal::BufferBarrier {
                 buffer: staging_buffer.raw(),
                 usage: hal::StateTransition {
@@ -902,7 +907,7 @@ impl Queue {
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
-        let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
+        let mut staging_buffer = StagingBuffer::new_sliced(&self.device, data_size)?;
 
         let staging_buffer = {
             profiling::scope!("copy");
@@ -947,7 +952,8 @@ impl Queue {
 
         self.device.check_is_valid()?;
 
-        let staging_buffer = StagingBuffer::new(&self.device, buffer_size)?;
+        // Consumed only by `write_staging_buffer`, which copies from its offset.
+        let staging_buffer = StagingBuffer::new_sliced(&self.device, buffer_size)?;
         let ptr = unsafe { staging_buffer.ptr() };
 
         Ok((staging_buffer, ptr))
@@ -1066,7 +1072,7 @@ impl Queue {
         self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
 
         let region = hal::BufferCopy {
-            src_offset: 0,
+            src_offset: staging_buffer.offset(),
             dst_offset: buffer_offset,
             size: staging_buffer.size,
         };
