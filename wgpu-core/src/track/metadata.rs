@@ -34,8 +34,24 @@ impl<T: Clone> ResourceMetadata<T> {
         resize_bitvec(&mut self.owned, size);
     }
 
+    /// Removes every member, keeping the tables at their current size.
+    ///
+    /// Only occupied slots are visited, so the cost follows the number of
+    /// members rather than the largest tracker index on the device. Leaving
+    /// the (now all-`None`) table in place also lets the next
+    /// [`set_size`](Self::set_size) with an unchanged size return immediately.
     pub(super) fn clear(&mut self) {
-        self.resources.clear();
+        const BITS_PER_BLOCK: usize = usize::BITS as usize;
+        let resources = &mut self.resources;
+        for (block_index, mut block) in self.owned.blocks().enumerate() {
+            while block != 0 {
+                let index = block_index * BITS_PER_BLOCK + block.trailing_zeros() as usize;
+                if let Some(slot) = resources.get_mut(index) {
+                    *slot = None;
+                }
+                block &= block - 1;
+            }
+        }
         self.owned.fill(false);
     }
 
@@ -136,6 +152,15 @@ impl<T: Clone> ResourceMetadata<T> {
             *self.resources.get_unchecked_mut(index) = None;
         }
         self.owned.set(index, false);
+    }
+}
+
+impl<T: Clone> Drop for ResourceMetadata<T> {
+    fn drop(&mut self) {
+        self.clear();
+        // SAFETY: `clear` left every slot `None`, which needs no drop; this
+        // only skips the per-slot scan of the whole table.
+        unsafe { self.resources.set_len(0) };
     }
 }
 
