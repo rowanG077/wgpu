@@ -148,6 +148,7 @@ define_lock_ranks! {
         BUFFER_BIND_GROUPS,
         BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         DEVICE_LOST_CLOSURE,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
@@ -162,6 +163,7 @@ define_lock_ranks! {
         COMMAND_BUFFER_DATA,
         BUFFER_MAP_STATE,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         DEVICE_TRACKERS,
         QUEUE_PENDING_WRITES,
         QUEUE_LIFE_TRACKER,
@@ -185,12 +187,14 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BLAS_COMPACTION_STATE,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
         BUFFER_MAP_STATE,
+        DEVICE_STAGING_POOL,
         DEVICE_TRACKERS,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_INITIALIZATION_STATUS,
@@ -212,6 +216,7 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_INITIALIZATION_STATUS,
         BUFFER_POOL,
+        DEVICE_STAGING_POOL,
         DEVICE_DEFERRED_DESTROY,
         DEVICE_TRACE,
         RESOURCE_POOL_INNER,
@@ -245,6 +250,7 @@ define_lock_ranks! {
     rank DEVICE_LOST_CLOSURE "Device::device_lost_closure" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
+    rank DEVICE_STAGING_POOL "Device::staging_pool" followed by { }
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }
     rank RESOURCE_POOL_INNER "ResourcePool::inner" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }

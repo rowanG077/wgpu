@@ -1495,29 +1495,197 @@ unsafe impl Sync for StagingBuffer {}
 #[derive(Debug)]
 pub struct StagingBuffer {
     raw: Box<dyn hal::DynBuffer>,
+    /// The size of `raw`: at least `size`, rounded up to the pool's size class.
+    capacity: wgt::BufferAddress,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
     is_coherent: bool,
     ptr: NonNull<u8>,
 }
 
+/// Recycles the HAL buffers behind [`StagingBuffer`]s.
+///
+/// Every `Queue::write_buffer`, `Queue::write_texture` and
+/// `Queue::create_staging_buffer` call needs a mappable `COPY_SRC` buffer that
+/// lives until its submission has completed. Creating and destroying one HAL
+/// buffer per call makes the cost of each upload depend on the backend's
+/// memory allocator, which can be proportional to the number of live
+/// allocations on the device. Uploads repeat with the same sizes from frame to
+/// frame, so completed buffers are kept, by power-of-two size class, and handed
+/// to later uploads instead.
+///
+/// The pool trims itself: buffers that stayed unused for a whole trim interval
+/// are destroyed, so a burst of uploads (for example while loading) does not
+/// retain its peak memory.
+pub(crate) struct StagingBufferPool {
+    inner: Mutex<StagingBufferPoolInner>,
+}
+
+struct StagingBufferPoolInner {
+    classes: [StagingBufferClass; StagingBufferPool::CLASS_COUNT],
+    releases_since_trim: u32,
+}
+
+#[derive(Default)]
+struct StagingBufferClass {
+    free: Vec<Box<dyn hal::DynBuffer>>,
+    /// Fewest free buffers seen since the last trim: these were never needed.
+    idle: usize,
+    /// The same count for the window before.
+    idle_before: usize,
+}
+
+impl fmt::Debug for StagingBufferPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagingBufferPool").finish_non_exhaustive()
+    }
+}
+
+impl StagingBufferPool {
+    /// Smallest pooled buffer: 256 bytes.
+    const MIN_CLASS: u32 = 8;
+    /// Largest pooled buffer: 4 MiB. Larger uploads are rare and keep the
+    /// one-shot behavior.
+    const MAX_CLASS: u32 = 22;
+    const CLASS_COUNT: usize = (Self::MAX_CLASS - Self::MIN_CLASS + 1) as usize;
+    /// Free bytes retained per size class, and the free buffer count limit.
+    /// Frames upload a few hundred small rows in bursts while earlier frames'
+    /// buffers are still in flight; 64 per class missed on most frames.
+    const CLASS_BYTES: u64 = 8 << 20;
+    const CLASS_BUFFERS: u64 = 256;
+    /// Completed staging buffers between two trims.
+    const TRIM_INTERVAL: u32 = 4096;
+    /// Free buffers per class a trim always keeps.
+    const TRIM_MARGIN: usize = 4;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(
+                rank::DEVICE_STAGING_POOL,
+                StagingBufferPoolInner {
+                    classes: Default::default(),
+                    releases_since_trim: 0,
+                },
+            ),
+        }
+    }
+
+    /// The pooled capacity for an upload of `size` bytes, if it is pooled.
+    fn class(&self, size: wgt::BufferAddress) -> Option<(usize, wgt::BufferAddress)> {
+        let class = size
+            .max(1 << Self::MIN_CLASS)
+            .checked_next_power_of_two()?
+            .trailing_zeros();
+        (class <= Self::MAX_CLASS).then(|| ((class - Self::MIN_CLASS) as usize, 1 << class))
+    }
+
+    fn acquire(&self, class: usize) -> Option<Box<dyn hal::DynBuffer>> {
+        let mut inner = self.inner.lock();
+        let class = &mut inner.classes[class];
+        let buffer = class.free.pop();
+        class.idle = class.idle.min(class.free.len());
+        buffer
+    }
+
+    /// Keep a completed buffer of `capacity` bytes, or destroy it.
+    fn release(
+        &self,
+        device: &dyn hal::DynDevice,
+        raw: Box<dyn hal::DynBuffer>,
+        capacity: wgt::BufferAddress,
+    ) {
+        let pooled = capacity
+            .is_power_of_two()
+            .then(|| self.class(capacity))
+            .flatten();
+        let Some((class, _)) = pooled else {
+            unsafe { device.destroy_buffer(raw) };
+            return;
+        };
+        let limit = (Self::CLASS_BYTES / capacity).clamp(2, Self::CLASS_BUFFERS) as usize;
+        let mut retired = Vec::new();
+        {
+            let mut inner = self.inner.lock();
+            let entry = &mut inner.classes[class];
+            if entry.free.len() < limit {
+                entry.free.push(raw);
+            } else {
+                retired.push(raw);
+            }
+            inner.releases_since_trim += 1;
+            if inner.releases_since_trim >= Self::TRIM_INTERVAL {
+                inner.releases_since_trim = 0;
+                for entry in &mut inner.classes {
+                    // Only buffers unused for two whole windows, beyond a small
+                    // margin: a miss costs a fresh allocation and first-touch
+                    // page faults, which showed up as frame-time spikes.
+                    let surplus = entry
+                        .idle
+                        .min(entry.idle_before)
+                        .saturating_sub(Self::TRIM_MARGIN)
+                        .min(entry.free.len());
+                    let keep = entry.free.len() - surplus;
+                    retired.extend(entry.free.drain(keep..));
+                    entry.idle_before = entry.idle - surplus.min(entry.idle);
+                    entry.idle = entry.free.len();
+                }
+            }
+        }
+        for raw in retired {
+            unsafe { device.destroy_buffer(raw) };
+        }
+    }
+
+    /// Destroy every pooled buffer. Called when the device is dropped.
+    pub(crate) fn clear(&self, device: &dyn hal::DynDevice) {
+        let buffers: Vec<_> = {
+            let mut inner = self.inner.lock();
+            inner
+                .classes
+                .iter_mut()
+                .flat_map(|class| {
+                    class.idle = 0;
+                    class.free.drain(..)
+                })
+                .collect()
+        };
+        for raw in buffers {
+            unsafe { device.destroy_buffer(raw) };
+        }
+    }
+}
+
 impl StagingBuffer {
     pub(crate) fn new(device: &Arc<Device>, size: wgt::BufferSize) -> Result<Self, DeviceError> {
         profiling::scope!("StagingBuffer::new");
-        let stage_desc = hal::BufferDescriptor {
-            label: hal_label(Some("(wgpu internal) Staging"), device.instance_flags),
-            size: size.get(),
-            usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
-            memory_flags: hal::MemoryFlags::TRANSIENT,
+        let class = device.staging_pool.class(size.get());
+        let capacity = class.map_or(size.get(), |(_, capacity)| capacity);
+        let raw = match class.and_then(|(class, _)| device.staging_pool.acquire(class)) {
+            Some(raw) => raw,
+            None => {
+                let stage_desc = hal::BufferDescriptor {
+                    label: hal_label(Some("(wgpu internal) Staging"), device.instance_flags),
+                    size: capacity,
+                    usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
+                    memory_flags: hal::MemoryFlags::TRANSIENT,
+                };
+                let (raw, _) = unsafe { device.raw().create_buffer(&stage_desc) }
+                    .map_err(|e| device.handle_hal_error(e))?;
+                raw
+            }
         };
-
-        let (raw, _) = unsafe { device.raw().create_buffer(&stage_desc) }
-            .map_err(|e| device.handle_hal_error(e))?;
-        let mapping = unsafe { device.raw().map_buffer(raw.as_ref(), 0..size.get()) }
-            .map_err(|e| device.handle_hal_error(e))?;
+        // A recycled buffer was unmapped by `flush`; map it again like a new one.
+        let mapping = match unsafe { device.raw().map_buffer(raw.as_ref(), 0..size.get()) } {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                unsafe { device.raw().destroy_buffer(raw) };
+                return Err(device.handle_hal_error(e));
+            }
+        };
 
         let staging_buffer = StagingBuffer {
             raw,
+            capacity,
             device: device.clone(),
             size,
             is_coherent: mapping.is_coherent,
@@ -1619,11 +1787,16 @@ impl StagingBuffer {
         unsafe { device.unmap_buffer(self.raw.as_ref()) };
 
         let StagingBuffer {
-            raw, device, size, ..
+            raw,
+            capacity,
+            device,
+            size,
+            ..
         } = self;
 
         FlushedStagingBuffer {
             raw: ManuallyDrop::new(raw),
+            capacity,
             device,
             size,
         }
@@ -1642,6 +1815,7 @@ crate::impl_storage_item!(StagingBuffer);
 #[derive(Debug)]
 pub struct FlushedStagingBuffer {
     raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
+    capacity: wgt::BufferAddress,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
 }
@@ -1654,10 +1828,13 @@ impl FlushedStagingBuffer {
 
 impl Drop for FlushedStagingBuffer {
     fn drop(&mut self) {
-        resource_log!("Destroy raw StagingBuffer");
+        resource_log!("Recycle raw StagingBuffer");
         // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
         let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
-        unsafe { self.device.raw().destroy_buffer(raw) };
+        // The submission that read this buffer has completed, or never happened.
+        self.device
+            .staging_pool
+            .release(self.device.raw(), raw, self.capacity);
     }
 }
 
