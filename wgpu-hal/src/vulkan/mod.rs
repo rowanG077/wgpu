@@ -343,6 +343,8 @@ struct RayTracingDeviceExtensionFunctions {
 /// device geometry, but affect the code paths taken internally.
 #[derive(Clone, Debug)]
 struct PrivateCapabilities {
+    #[cfg(target_os = "linux")]
+    present_timing: Option<bool>,
     image_view_usage: bool,
     timeline_semaphores: bool,
     texture_d24: bool,

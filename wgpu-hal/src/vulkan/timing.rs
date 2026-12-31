@@ -23,6 +23,41 @@ pub(super) struct Enable {
     id: ffi::IdFeatures,
 }
 
+// None means no feedback. Absolute presentation targets are optional.
+pub(super) fn capabilities(
+    instance: &super::InstanceShared,
+    device: vk::PhysicalDevice,
+    properties: &super::adapter::PhysicalDeviceProperties,
+) -> Option<bool> {
+    if !instance
+        .flags
+        .contains(wgt::InstanceFlags::VULKAN_PRESENT_TIMING)
+        || instance.instance_api_version < vk::API_VERSION_1_1
+        || !instance
+            .extensions
+            .contains(&khr::get_surface_capabilities2::NAME)
+        || !REQUIRED.iter().all(|e| properties.supports_extension(e))
+    {
+        return None;
+    }
+    let mut ids = ffi::IdFeatures::default();
+    let mut timing = ffi::Features {
+        next: ptr::from_mut(&mut ids).cast(),
+        ..Default::default()
+    };
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: ptr::from_mut(&mut timing).cast(),
+        ..Default::default()
+    };
+    // SAFETY: both output structures are supported by this device and outlive the query.
+    unsafe {
+        instance
+            .raw
+            .get_physical_device_features2(device, &mut query)
+    };
+    (timing.timing != 0 && ids.enabled != 0).then_some(timing.absolute != 0)
+}
+
 impl Enable {
     pub(super) fn configure(
         &mut self,
@@ -30,49 +65,25 @@ impl Enable {
         extensions: &mut Vec<&'static CStr>,
         info: &mut vk::DeviceCreateInfo<'_>,
     ) {
-        let inst = &adapter.instance;
-        if !inst
-            .flags
-            .contains(wgt::InstanceFlags::VULKAN_PRESENT_TIMING)
-            || inst.instance_api_version < vk::API_VERSION_1_1
-            || !inst
-                .extensions
-                .contains(&khr::get_surface_capabilities2::NAME)
-            || !REQUIRED
-                .iter()
-                .all(|e| adapter.phd_capabilities.supports_extension(e))
-            || REQUIRED.iter().any(|e| extensions.contains(e))
-        {
+        let Some(absolute) = adapter.private_caps.present_timing else {
+            return;
+        };
+        if REQUIRED.iter().any(|e| extensions.contains(e)) {
             return;
         }
-
-        self.timing.next = ptr::from_mut(&mut self.id).cast();
-        let mut query = vk::PhysicalDeviceFeatures2 {
-            p_next: ptr::from_mut(&mut self.timing).cast(),
-            ..Default::default()
-        };
-        // SAFETY: both output structures are supported by this device and outlive the query.
-        unsafe {
-            inst.raw
-                .get_physical_device_features2(adapter.raw, &mut query)
-        };
-        if self.timing.timing == 0 || self.timing.absolute == 0 || self.id.enabled == 0 {
-            return;
-        }
-        self.timing.relative = 0;
+        self.id.enabled = vk::TRUE;
         self.id.next = info.p_next.cast_mut();
+        self.timing.timing = vk::TRUE;
+        self.timing.absolute = absolute.into();
+        self.timing.next = ptr::from_mut(&mut self.id).cast();
         info.p_next = ptr::from_ref(&self.timing).cast();
         extensions.extend(REQUIRED);
     }
 }
 
 pub(super) fn support(device: &DeviceShared, surface: vk::SurfaceKHR) -> Option<bool> {
-    if !device.enabled_extensions.contains(&TIMING)
-        || !device
-            .instance
-            .flags
-            .contains(wgt::InstanceFlags::VULKAN_PRESENT_TIMING)
-    {
+    let absolute = device.private_caps.present_timing?;
+    if !device.enabled_extensions.contains(&TIMING) {
         return None;
     }
     let instance = &device.instance;
@@ -95,7 +106,7 @@ pub(super) fn support(device: &DeviceShared, surface: vk::SurfaceKHR) -> Option<
         && ids.supported != 0
         && caps.timing != 0
         && caps.stages & ffi::FIRST_PIXEL_OUT != 0)
-        .then_some(caps.absolute != 0)
+        .then_some(absolute && caps.absolute != 0)
 }
 
 pub(super) const FLAGS: vk::SwapchainCreateFlagsKHR =
