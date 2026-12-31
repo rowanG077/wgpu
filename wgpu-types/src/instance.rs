@@ -238,6 +238,8 @@ bitflags::bitflags! {
         ///
         /// When `Self::from_env()` is used takes value from `WGPU_STRICT_WEBGPU_COMPLIANCE` environment variable.
         const STRICT_WEBGPU_COMPLIANCE = 1 << 7;
+        /// Enable Vulkan presentation timestamps and FIFO targets on supported Linux surfaces.
+        const VULKAN_PRESENT_TIMING = 1 << 8;
     }
 }
 

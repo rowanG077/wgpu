@@ -34,6 +34,10 @@ mod instance;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
+#[cfg(target_os = "linux")]
+mod timing;
+#[cfg(target_os = "linux")]
+pub use timing::PresentationTiming;
 
 pub use adapter::PhysicalDeviceFeatures;
 
@@ -815,6 +819,8 @@ pub enum TextureMemory {
 
 #[derive(Debug)]
 pub struct Texture {
+    #[cfg(target_os = "linux")]
+    timing: Option<Box<PresentationTiming>>,
     raw: vk::Image,
     memory: TextureMemory,
     format: wgt::TextureFormat,
@@ -829,6 +835,12 @@ pub struct Texture {
 impl crate::DynTexture for Texture {}
 
 impl Texture {
+    /// Returns presentation feedback for a timing-enabled Vulkan surface texture.
+    #[cfg(target_os = "linux")]
+    pub fn presentation_timing(&self) -> Option<&PresentationTiming> {
+        self.timing.as_deref()
+    }
+
     /// # Safety
     ///
     /// - The image handle must not be manually destroyed

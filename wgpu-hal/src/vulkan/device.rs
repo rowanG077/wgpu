@@ -308,6 +308,8 @@ impl super::Device {
         }
 
         super::Texture {
+            #[cfg(target_os = "linux")]
+            timing: None,
             raw: vk_image,
             drop_guard,
             memory,

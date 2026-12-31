@@ -3010,6 +3010,13 @@ impl super::Adapter {
 
         let mut pre_info = vk::DeviceCreateInfo::default();
 
+        #[cfg(target_os = "linux")]
+        let mut timing = super::timing::Enable::default();
+        #[cfg(target_os = "linux")]
+        if callback.is_none() {
+            timing.configure(self, &mut enabled_extensions, &mut pre_info);
+        }
+
         if let Some(callback) = callback {
             callback(super::CreateDeviceCallbackArgs {
                 extensions: &mut enabled_extensions,

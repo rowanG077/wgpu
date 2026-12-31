@@ -197,6 +197,12 @@ impl Surface for NativeSurface {
 
         let original_format = device.shared.private_caps.map_texture_format(config.format);
         let mut raw_flags = vk::SwapchainCreateFlagsKHR::empty();
+        #[cfg(target_os = "linux")]
+        let timing = crate::vulkan::timing::support(&device.shared, self.raw);
+        #[cfg(target_os = "linux")]
+        if timing.is_some() {
+            raw_flags |= crate::vulkan::timing::FLAGS;
+        }
         let mut raw_view_formats: Vec<vk::Format> = vec![];
         if !config.view_formats.is_empty() {
             raw_flags |= vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT;
@@ -298,6 +304,14 @@ impl Surface for NativeSurface {
             acquire_semaphores,
             next_acquire_index: 0,
             present_semaphores,
+            #[cfg(target_os = "linux")]
+            timing: timing.and_then(|absolute| {
+                crate::vulkan::timing::Timing::new(
+                    &device.shared,
+                    raw,
+                    absolute && info.present_mode == vk::PresentModeKHR::FIFO,
+                )
+            }),
             next_present_time: None,
         }))
     }
@@ -365,6 +379,8 @@ pub(crate) struct NativeSwapchain {
     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
+    #[cfg(target_os = "linux")]
+    timing: Option<crate::vulkan::timing::Timing>,
 }
 
 impl Drop for NativeSwapchain {
@@ -530,6 +546,11 @@ impl Swapchain for NativeSwapchain {
         let texture = crate::vulkan::SurfaceTexture {
             index,
             texture: crate::vulkan::Texture {
+                #[cfg(target_os = "linux")]
+                timing: self
+                    .timing
+                    .as_mut()
+                    .and_then(|clock| clock.acquire(self.device.raw.handle(), self.raw)),
                 raw: self.images[index as usize],
                 drop_guard: None,
                 memory: crate::vulkan::TextureMemory::External,
@@ -612,7 +633,19 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+            let present = |info: &vk::PresentInfoKHR<'_>| unsafe {
+                self.functor.queue_present(queue.raw, info)
+            };
+            #[cfg(target_os = "linux")]
+            let result = match (&mut self.timing, texture.texture.presentation_timing()) {
+                (Some(timing), Some(frame)) if vk_info.p_next.is_null() => {
+                    timing.queue(frame, &vk_info, present)
+                }
+                _ => present(&vk_info),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let result = present(&vk_info);
+            result.map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
                     vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
