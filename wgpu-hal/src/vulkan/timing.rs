@@ -2,6 +2,7 @@
 mod ffi;
 
 use alloc::{boxed::Box, vec::Vec};
+use arrayvec::ArrayVec;
 use ash::{khr, vk};
 use core::{ffi::CStr, ptr};
 use parking_lot::Mutex;
@@ -104,37 +105,82 @@ pub(super) const FLAGS: vk::SwapchainCreateFlagsKHR =
 /// Targets and reports use the same domain, which may be stage-local.
 #[derive(Debug)]
 pub struct PresentationTiming {
-    /// Last completed, non-discarded presentation since the previous acquisition.
-    pub presented: Option<(u64, u64)>,
-    /// Refresh duration in nanoseconds, or zero when unknown.
+    /// First requested ID in the current swapchain time domain, or zero before its first request.
+    pub first_id: u64,
+    presented: ArrayVec<(u64, u64), 8>,
+    /// Refresh duration in nanoseconds (minimum for VRR), or zero when unknown.
     pub refresh_ns: u64,
     /// Whether this swapchain accepts absolute presentation targets.
     pub can_target: bool,
+    /// When true, use only differences between timestamps in this domain.
+    pub stage_local: bool,
     request: Mutex<(u64, u64)>,
 }
 
 impl PresentationTiming {
+    /// Completed, non-discarded (ID, timestamp) pairs in presentation order.
+    pub fn presented(&self) -> &[(u64, u64)] {
+        &self.presented
+    }
+
     /// Request feedback for this image. IDs must strictly increase on this swapchain.
-    /// A zero target leaves scheduling to the compositor. Non-FIFO modes ignore targets.
+    /// A zero target leaves scheduling to the compositor.
     pub fn request(&self, id: u64, target_ns: u64) {
         *self.request.lock() = (id, if self.can_target { target_ns } else { 0 });
     }
 }
 
-pub(super) struct Timing {
-    domain: u64,
+struct Domain {
     clock: i32,
+    id: u64,
+    counter: u64,
+}
+
+impl Domain {
+    fn query(get: ffi::GetDomains, dev: vk::Device, raw: vk::SwapchainKHR) -> Option<Self> {
+        let mut clocks = [-1; 8];
+        let mut ids = [0; 8];
+        let mut out = ffi::Domains {
+            count: clocks.len() as u32,
+            domains: clocks.as_mut_ptr(),
+            ids: ids.as_mut_ptr(),
+            ..Default::default()
+        };
+        let mut counter = 0;
+        // SAFETY: the swapchain has both timing and ID flags.
+        unsafe { get(dev, raw, &mut out, &mut counter) }
+            .result()
+            .ok()?;
+        let index = clocks
+            .iter()
+            .position(|&d| d == ffi::CLOCK_MONOTONIC)
+            .or_else(|| clocks.iter().position(|&d| d == ffi::STAGE_LOCAL))?;
+        Some(Self {
+            clock: clocks[index],
+            id: ids[index],
+            counter,
+        })
+    }
+}
+
+pub(super) struct Timing {
+    domain: Domain,
+    get_domains: ffi::GetDomains,
     get_results: ffi::GetResults,
     get_properties: ffi::GetProperties,
+    first_id: u64,
     last_id: u64,
     pending: u32,
-    refresh: u64,
     can_target: bool,
     disabled: bool,
 }
 
 impl Timing {
-    pub(super) fn new(device: &DeviceShared, raw: vk::SwapchainKHR, fifo: bool) -> Option<Self> {
+    pub(super) fn new(
+        device: &DeviceShared,
+        raw: vk::SwapchainKHR,
+        can_target: bool,
+    ) -> Option<Self> {
         let dev = device.raw.handle();
         // SAFETY: these four entry points have the Vulkan registry signatures in ffi.
         macro_rules! load {
@@ -152,32 +198,16 @@ impl Timing {
         let set_size = load!(c"vkSetSwapchainPresentTimingQueueSizeEXT", ffi::SetSize);
         let get_properties = load!(c"vkGetSwapchainTimingPropertiesEXT", ffi::GetProperties);
         let get_results = load!(c"vkGetPastPresentationTimingEXT", ffi::GetResults);
-        let mut clocks = [-1; 8];
-        let mut ids = [0; 8];
-        let mut out = ffi::Domains {
-            count: clocks.len() as u32,
-            domains: clocks.as_mut_ptr(),
-            ids: ids.as_mut_ptr(),
-            ..Default::default()
-        };
-        // SAFETY: the newly created swapchain has both timing and ID flags.
-        unsafe { domains(dev, raw, &mut out, ptr::null_mut()) }
-            .result()
-            .ok()?;
-        let index = clocks
-            .iter()
-            .position(|&d| d == ffi::CLOCK_MONOTONIC)
-            .or_else(|| clocks.iter().position(|&d| d == ffi::STAGE_LOCAL))?;
         unsafe { set_size(dev, raw, SLOTS) }.result().ok()?;
         Some(Self {
-            domain: ids[index],
-            clock: clocks[index],
+            domain: Domain::query(domains, dev, raw)?,
+            get_domains: domains,
             get_results,
             get_properties,
+            first_id: 0,
             last_id: 0,
             pending: 0,
-            refresh: 0,
-            can_target: fifo,
+            can_target,
             disabled: false,
         })
     }
@@ -190,19 +220,18 @@ impl Timing {
         if self.disabled {
             return None;
         }
-        let mut props = ffi::Properties::default();
-        let result = unsafe { (self.get_properties)(dev, raw, &mut props, ptr::null_mut()) };
-        if !matches!(result, vk::Result::SUCCESS | vk::Result::NOT_READY) {
-            self.disabled = true;
-            return None;
-        }
-        self.refresh = if result == vk::Result::NOT_READY || props.interval == u64::MAX {
-            0
-        } else {
-            props.duration
-        };
-        let mut presented = None;
+        let mut presented = ArrayVec::new();
+        let mut refresh_ns = 0;
         if self.pending != 0 {
+            let mut props = ffi::Properties::default();
+            let result = unsafe { (self.get_properties)(dev, raw, &mut props, ptr::null_mut()) };
+            if !matches!(result, vk::Result::SUCCESS | vk::Result::NOT_READY) {
+                self.disabled = true;
+                return None;
+            }
+            if result == vk::Result::SUCCESS {
+                refresh_ns = props.duration;
+            }
             let input = ffi::PastInfo {
                 swapchain: raw,
                 ..Default::default()
@@ -224,27 +253,39 @@ impl Timing {
                 self.disabled = true;
                 return None;
             }
+            if results.domains_counter != self.domain.counter {
+                // A window can move to another display without replacing its swapchain.
+                let Some(domain) = Domain::query(self.get_domains, dev, raw) else {
+                    self.disabled = true;
+                    return None;
+                };
+                self.domain = domain;
+                self.first_id = 0;
+            }
             for (record, stage) in records.iter().zip(&stages).take(results.count as usize) {
                 if record.complete == 0 {
                     continue;
                 }
                 self.pending = self.pending.saturating_sub(1);
-                if record.domain_id == self.domain
-                    && record.domain == self.clock
+                if self.first_id != 0
+                    && record.id >= self.first_id
+                    && record.domain_id == self.domain.id
+                    && record.domain == self.domain.clock
                     && record.stage_count == 1
                     && stage.stage == ffi::FIRST_PIXEL_OUT
                     && stage.time != 0
                     && stage.time != u64::MAX
-                    && record.id != 0
                 {
-                    presented = Some((record.id, stage.time));
+                    presented.push((record.id, stage.time));
                 }
             }
         }
         Some(Box::new(PresentationTiming {
+            first_id: self.first_id,
             presented,
-            refresh_ns: self.refresh,
+            refresh_ns,
             can_target: self.can_target,
+            stage_local: self.domain.clock == ffi::STAGE_LOCAL,
             request: Mutex::new((0, 0)),
         }))
     }
@@ -256,12 +297,16 @@ impl Timing {
         present: impl FnOnce(&vk::PresentInfoKHR<'_>) -> Result<bool, vk::Result>,
     ) -> Result<bool, vk::Result> {
         let (id, target) = *frame.request.lock();
-        if self.disabled || id <= self.last_id || self.pending >= SLOTS {
+        if self.disabled
+            || frame.first_id != self.first_id
+            || id <= self.last_id
+            || self.pending >= SLOTS
+        {
             return present(info);
         }
         let timing = ffi::Timing {
             queries: ffi::FIRST_PIXEL_OUT,
-            domain_id: self.domain,
+            domain_id: self.domain.id,
             target_stage: ffi::FIRST_PIXEL_OUT,
             target,
             flags: if target != 0 { ffi::NEAREST_REFRESH } else { 0 },
@@ -285,6 +330,9 @@ impl Timing {
         };
         let result = present(&enriched);
         if result.is_ok() {
+            if self.first_id == 0 {
+                self.first_id = id;
+            }
             self.last_id = id;
             self.pending += 1;
         }

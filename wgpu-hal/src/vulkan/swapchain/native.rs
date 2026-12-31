@@ -198,7 +198,11 @@ impl Surface for NativeSurface {
         let original_format = device.shared.private_caps.map_texture_format(config.format);
         let mut raw_flags = vk::SwapchainCreateFlagsKHR::empty();
         #[cfg(target_os = "linux")]
-        let timing = crate::vulkan::timing::support(&device.shared, self.raw);
+        let timing = if config.present_mode == wgt::PresentMode::Fifo {
+            crate::vulkan::timing::support(&device.shared, self.raw)
+        } else {
+            None
+        };
         #[cfg(target_os = "linux")]
         if timing.is_some() {
             raw_flags |= crate::vulkan::timing::FLAGS;
@@ -306,11 +310,7 @@ impl Surface for NativeSurface {
             present_semaphores,
             #[cfg(target_os = "linux")]
             timing: timing.and_then(|absolute| {
-                crate::vulkan::timing::Timing::new(
-                    &device.shared,
-                    raw,
-                    absolute && info.present_mode == vk::PresentModeKHR::FIFO,
-                )
+                crate::vulkan::timing::Timing::new(&device.shared, raw, absolute)
             }),
             next_present_time: None,
         }))
