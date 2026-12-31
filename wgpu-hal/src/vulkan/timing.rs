@@ -110,6 +110,8 @@ pub struct PresentationTiming {
     presented: ArrayVec<(u64, u64), 8>,
     /// Refresh duration in nanoseconds (minimum for VRR), or zero when unknown.
     pub refresh_ns: u64,
+    /// True when Vulkan reports that the surface is currently using variable refresh.
+    pub variable_refresh: bool,
     /// Whether this swapchain accepts absolute presentation targets.
     pub can_target: bool,
     /// When true, use only differences between timestamps in this domain.
@@ -171,6 +173,7 @@ pub(super) struct Timing {
     first_id: u64,
     last_id: u64,
     pending: u32,
+    variable_refresh: bool,
     can_target: bool,
     disabled: bool,
 }
@@ -207,6 +210,7 @@ impl Timing {
             first_id: 0,
             last_id: 0,
             pending: 0,
+            variable_refresh: false,
             can_target,
             disabled: false,
         })
@@ -231,6 +235,7 @@ impl Timing {
             }
             if result == vk::Result::SUCCESS {
                 refresh_ns = props.duration;
+                self.variable_refresh = props.interval == u64::MAX;
             }
             let input = ffi::PastInfo {
                 swapchain: raw,
@@ -284,6 +289,7 @@ impl Timing {
             first_id: self.first_id,
             presented,
             refresh_ns,
+            variable_refresh: self.variable_refresh,
             can_target: self.can_target,
             stage_local: self.domain.clock == ffi::STAGE_LOCAL,
             request: Mutex::new((0, 0)),
