@@ -23,6 +23,7 @@ fn main() {
         ) },
         metal: { all(target_vendor = "apple", feature = "metal") },
         vulkan: { all(not(target_family = "wasm"), feature = "vulkan") },
+        vulkan_feedback: { all(vulkan, any(target_os = "linux", windows)) },
         // The shared DXGI presentation code (`auxil::dxgi`) is built for DX12 and for the
         // Windows Vulkan backend (which can present through a DXGI flip-model swapchain).
         dxgi: { any(dx12, all(vulkan, target_os = "windows")) },

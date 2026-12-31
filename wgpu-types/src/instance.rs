@@ -259,6 +259,12 @@ bitflags::bitflags! {
         ///
         /// When `Self::from_env()` is used takes value from `WGPU_DEBUG_PRINTF` environment variable.
         const DEBUG_PRINTF = 1 << 8;
+
+        /// Request presentation feedback when acquiring surface textures.
+        ///
+        /// This may incur extra work on each acquisition and presentation.
+        /// Unsupported surfaces continue to work without reporting feedback.
+        const PRESENTATION_FEEDBACK = 1 << 9;
     }
 }
 

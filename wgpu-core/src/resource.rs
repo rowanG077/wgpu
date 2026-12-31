@@ -2002,6 +2002,15 @@ impl RawResourceAccess for Texture {
 }
 
 impl Texture {
+    /// Returns any presentation feedback collected when the surface texture was acquired.
+    pub fn presentation_feedback(&self) -> Option<wgt::PresentationFeedback> {
+        let guard = self.device.snatchable_lock.read();
+        let TextureInner::Surface { raw } = self.state().ok()?.inner.get(&guard)? else {
+            return None;
+        };
+        raw.presentation_feedback().cloned()
+    }
+
     pub(crate) fn state(&self) -> Result<&TextureState, InvalidResourceError> {
         match &self.state {
             ResourceState::Valid(state) => Ok(state),

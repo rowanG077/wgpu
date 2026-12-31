@@ -838,7 +838,7 @@ impl super::Adapter {
         );
 
         // TODO: Determine if IPresentationManager is supported
-        let presentation_timer = auxil::dxgi::time::PresentationTimer::new_dxgi();
+        let presentation_timer = auxil::dxgi::time::PresentationTimer::Dxgi;
 
         let downlevel = wgt::DownlevelCapabilities::default();
 

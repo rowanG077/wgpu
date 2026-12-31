@@ -337,6 +337,16 @@ pub type MemoryRange = Range<wgt::BufferAddress>;
 pub type FenceValue = u64;
 pub type AtomicFenceValue = wgpu_sync::atomic::AtomicU64;
 
+#[cfg(any(vulkan_feedback, dx12))]
+fn new_presentation_feedback() -> Box<wgt::PresentationFeedback> {
+    static NEXT_ID: wgpu_sync::atomic::AtomicU64 = wgpu_sync::atomic::AtomicU64::new(1);
+    Box::new(wgt::PresentationFeedback {
+        frame_id: NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+        presented: Vec::new(),
+        refresh_interval: None,
+    })
+}
+
 /// A callback to signal that wgpu is no longer using a resource.
 #[cfg(all(any(gles, vulkan, metal, dx12), not(webgl)))]
 pub type DropCallback = Box<dyn FnOnce() + Send + Sync + 'static>;

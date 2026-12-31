@@ -91,7 +91,7 @@ mod view;
 
 pub use instance::Dx12AdapterOptions;
 
-use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::ToOwned as _, boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{ffi, fmt, ops::Deref};
 
 use arrayvec::ArrayVec;
@@ -314,6 +314,7 @@ struct SwapChain {
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
     restart_pending: bool,
+    timing: Option<auxil::dxgi::timing::Timing>,
 }
 
 pub struct Surface {
@@ -770,6 +771,7 @@ pub struct Texture {
     /// importers wrapping one plane of a multi-plane DXGI resource as a
     /// single-plane wgpu texture.
     plane_slice_override: Option<u32>,
+    feedback: Option<Box<wgt::PresentationFeedback>>,
 
     // The `_drop_guard` field must be the last field of this struct so it is
     // dropped last, after this texture's reference to `resource` is released.
@@ -824,7 +826,11 @@ impl Texture {
 }
 
 impl crate::DynTexture for Texture {}
-impl crate::DynSurfaceTexture for Texture {}
+impl crate::DynSurfaceTexture for Texture {
+    fn presentation_feedback(&self) -> Option<&wgt::PresentationFeedback> {
+        self.feedback.as_deref()
+    }
+}
 
 impl core::borrow::Borrow<dyn crate::DynTexture> for Texture {
     fn borrow(&self) -> &dyn crate::DynTexture {
@@ -1356,6 +1362,7 @@ impl crate::Surface for Surface {
             format: config.format,
             size: config.extent,
             restart_pending: true,
+            timing: auxil::dxgi::timing::Timing::new(device.shared.private_caps.instance_flags),
         });
 
         Ok(())
@@ -1412,6 +1419,7 @@ impl crate::Surface for Surface {
                 sc.format.theoretical_memory_footprint(sc.size),
             ),
             plane_slice_override: None,
+            feedback: sc.timing.as_mut().map(|t| t.acquire(&sc.raw)),
             _drop_guard: None,
         };
         Ok(crate::AcquiredSurfaceTexture {
@@ -1481,7 +1489,7 @@ impl crate::Queue for Queue {
     unsafe fn present(
         &self,
         surface: &Surface,
-        _texture: Texture,
+        texture: Texture,
         _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
         let mut swapchain = surface.swap_chain.write();
@@ -1490,7 +1498,7 @@ impl crate::Queue for Queue {
 
         let (interval, flags) = auxil::dxgi::swapchain::present_flags(sc.present_mode);
 
-        if sc.restart_pending {
+        let status = if sc.restart_pending {
             sc.restart_pending = false;
 
             // Frames queued before a resize have the old size, and DWM would stretch them to the
@@ -1499,14 +1507,14 @@ impl crate::Queue for Queue {
             // https://github.com/bigfatbrowncat/noflicker_directx_window
             profiling::scope!("IDXGISwapchain3::Present(RESTART)");
             unsafe { sc.raw.Present(1, Dxgi::DXGI_PRESENT_RESTART) }
-                .ok()
-                .into_device_result("Present(RESTART)")?;
         } else {
             profiling::scope!("IDXGISwapchain3::Present");
             unsafe { sc.raw.Present(interval, flags) }
-                .ok()
-                .into_device_result("Present")?;
+        };
+        if let (Some(timing), Some(frame)) = (&mut sc.timing, &texture.feedback) {
+            timing.presented(&sc.raw, frame.frame_id, status);
         }
+        status.ok().into_device_result("Present")?;
         sc.pending_present_count += 1;
 
         Ok(())

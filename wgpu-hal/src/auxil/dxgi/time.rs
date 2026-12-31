@@ -2,12 +2,20 @@
 
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
+pub(crate) fn qpc_ns(ticks: u64) -> u128 {
+    static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let frequency = FREQUENCY.get_or_init(|| {
+        let mut frequency = 0;
+        unsafe { QueryPerformanceFrequency(&mut frequency) }.unwrap();
+        frequency.try_into().unwrap()
+    });
+    u128::from(ticks) * 1_000_000_000 / u128::from(*frequency)
+}
+
+#[derive(Debug)]
 pub enum PresentationTimer {
     /// DXGI uses [`QueryPerformanceCounter()`]
-    Dxgi {
-        /// How many ticks of QPC per second
-        frequency: u64,
-    },
+    Dxgi,
     /// [`IPresentationManager`] uses [`QueryInterruptTimePrecise()`]
     ///
     /// [`IPresentationManager`]: https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/CompositionSwapchain/struct.IPresentationManager.html
@@ -18,39 +26,7 @@ pub enum PresentationTimer {
     },
 }
 
-impl core::fmt::Debug for PresentationTimer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            Self::Dxgi { frequency } => f
-                .debug_struct("DXGI")
-                .field("frequency", &frequency)
-                .finish(),
-            Self::IPresentationManager {
-                fnQueryInterruptTimePrecise,
-            } => f
-                .debug_struct("IPresentationManager")
-                .field(
-                    "QueryInterruptTimePrecise",
-                    &(fnQueryInterruptTimePrecise as usize),
-                )
-                .finish(),
-        }
-    }
-}
-
 impl PresentationTimer {
-    /// Create a presentation timer using QueryPerformanceFrequency (what DXGI uses for presentation times)
-    pub fn new_dxgi() -> Self {
-        let mut frequency = 0;
-        unsafe { QueryPerformanceFrequency(&mut frequency) }.unwrap();
-
-        Self::Dxgi {
-            frequency: frequency
-                .try_into()
-                .expect("Frequency should not be negative"),
-        }
-    }
-
     /// Create a presentation timer using QueryInterruptTimePrecise (what IPresentationManager uses for presentation times)
     ///
     /// Panics if QueryInterruptTimePrecise isn't found (below Win10)
@@ -76,12 +52,11 @@ impl PresentationTimer {
     pub fn get_timestamp_ns(&self) -> u128 {
         // Always do u128 math _after_ hitting the timing function.
         match *self {
-            PresentationTimer::Dxgi { frequency } => {
+            PresentationTimer::Dxgi => {
                 let mut counter = 0;
                 unsafe { QueryPerformanceCounter(&mut counter) }.unwrap();
 
-                // counter * (1_000_000_000 / freq) but re-ordered to make more precise
-                (counter as u128 * 1_000_000_000) / frequency as u128
+                qpc_ns(counter as u64)
             }
             PresentationTimer::IPresentationManager {
                 fnQueryInterruptTimePrecise,

@@ -318,6 +318,10 @@ impl super::Instance {
 
         // VK_KHR_surface
         extensions.push(khr::surface::NAME);
+        #[cfg(vulkan_feedback)]
+        if flags.contains(wgt::InstanceFlags::PRESENTATION_FEEDBACK) {
+            extensions.push(khr::get_surface_capabilities2::NAME);
+        }
 
         // Platform-specific WSI extensions
         if cfg!(all(

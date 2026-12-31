@@ -828,6 +828,7 @@ impl Surface for DxgiSurface {
         Ok(Box::new(DxgiSwapchain {
             device: Arc::clone(&device.shared),
             swapchain,
+            timing: dxgi::timing::Timing::new(device.shared.instance.flags),
             waitable,
             // A new waitable object can be awaited `maximum_frame_latency` times before stall.
             pending_present_count: config.maximum_frame_latency as usize,
@@ -968,6 +969,7 @@ impl DxgiSurface {
 
 pub(crate) struct DxgiSwapchain {
     swapchain: IDXGISwapChain3,
+    timing: Option<dxgi::timing::Timing>,
     waitable: OwnedHandle,
     /// Number of waits on `waitable` that will complete without stalling. Only a successful
     /// present adds one, so an acquire after a discarded or failed acquire does not stall.
@@ -1127,6 +1129,7 @@ impl Swapchain for DxgiSwapchain {
         let buffer = &self.buffers[index];
         let identity = self.device.texture_identity_factory.next();
         let texture = crate::vulkan::SurfaceTexture {
+            feedback: self.timing.as_mut().map(|t| t.acquire(&self.swapchain)),
             index: index as u32,
             texture: crate::vulkan::Texture {
                 raw: buffer.texture.raw,
@@ -1199,9 +1202,11 @@ impl Swapchain for DxgiSwapchain {
             )
         }?;
 
-        let present_result = unsafe { self.swapchain.Present(sync_interval, present_flags_value) }
-            .ok()
-            .into_device_result("IDXGISwapChain::Present");
+        let status = unsafe { self.swapchain.Present(sync_interval, present_flags_value) };
+        if let (Some(timing), Some(frame)) = (&mut self.timing, &texture.feedback) {
+            timing.presented(&self.swapchain, frame.frame_id, status);
+        }
+        let present_result = status.ok().into_device_result("IDXGISwapChain::Present");
         if present_result.is_ok() {
             self.pending_present_count += 1;
         }

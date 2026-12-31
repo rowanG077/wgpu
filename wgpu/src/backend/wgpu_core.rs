@@ -2049,6 +2049,10 @@ impl dispatch::BufferInterface for CoreBuffer {
 }
 
 impl dispatch::TextureInterface for CoreTexture {
+    fn presentation_feedback(&self) -> Option<crate::PresentationFeedback> {
+        self.wgpu_texture.presentation_feedback()
+    }
+
     fn create_view(
         &self,
         desc: &crate::TextureViewDescriptor<'_>,

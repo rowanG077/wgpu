@@ -19,8 +19,8 @@ pub mod hdr;
 pub mod name;
 pub mod result;
 pub mod swapchain;
-#[cfg(dx12)]
 pub mod time;
+pub mod timing;
 #[cfg(dx12)]
 pub mod types;
 

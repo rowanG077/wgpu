@@ -211,6 +211,12 @@ impl Surface for NativeSurface {
 
         let original_format = device.shared.private_caps.map_texture_format(config.format);
         let mut raw_flags = vk::SwapchainCreateFlagsKHR::empty();
+        #[cfg(vulkan_feedback)]
+        let feedback = crate::vulkan::timing::supported(&device.shared, self.raw);
+        #[cfg(vulkan_feedback)]
+        if feedback {
+            raw_flags |= crate::vulkan::timing::FLAGS;
+        }
         let mut raw_view_formats: Vec<vk::Format> = vec![];
         if !config.view_formats.is_empty() {
             raw_flags |= vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT;
@@ -338,6 +344,12 @@ impl Surface for NativeSurface {
             acquire_semaphores,
             next_acquire_index: 0,
             present_semaphores,
+            #[cfg(vulkan_feedback)]
+            timing: if feedback {
+                crate::vulkan::timing::Timing::new(&device.shared, raw)
+            } else {
+                None
+            },
             next_present_time: None,
             next_present_chain: None,
         }))
@@ -422,6 +434,8 @@ pub(crate) struct NativeSwapchain {
     /// Set only through
     /// [`Surface::set_next_present_chain()`](crate::vulkan::Surface::set_next_present_chain).
     next_present_chain: Option<PnextChain>,
+    #[cfg(vulkan_feedback)]
+    timing: Option<crate::vulkan::timing::Timing>,
 }
 
 impl Drop for NativeSwapchain {
@@ -614,6 +628,11 @@ impl Swapchain for NativeSwapchain {
         let identity = self.device.texture_identity_factory.next();
 
         let texture = crate::vulkan::SurfaceTexture {
+            #[cfg(vulkan_feedback)]
+            feedback: self
+                .timing
+                .as_mut()
+                .and_then(|t| t.acquire(&self.device, self.raw)),
             index,
             texture: crate::vulkan::Texture {
                 raw: self.images[index as usize],
@@ -681,6 +700,9 @@ impl Swapchain for NativeSwapchain {
             .image_indices(&image_indices)
             .wait_semaphores(&wait_semaphores);
 
+        // Custom chains can carry their own presentation IDs or timing requests.
+        #[cfg(vulkan_feedback)]
+        let custom_timing = self.next_present_time.is_some() || self.next_present_chain.is_some();
         let mut display_timing;
         let present_times;
         let vk_info = if let Some(present_time) = self.next_present_time.take() {
@@ -720,7 +742,19 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+            let present = |info: &vk::PresentInfoKHR<'_>| unsafe {
+                self.functor.queue_present(queue.raw, info)
+            };
+            #[cfg(vulkan_feedback)]
+            let result = match (&mut self.timing, &texture.feedback) {
+                (Some(timing), Some(frame)) if !custom_timing => {
+                    timing.queue(frame.frame_id, &vk_info, present)
+                }
+                _ => present(&vk_info),
+            };
+            #[cfg(not(vulkan_feedback))]
+            let result = present(&vk_info);
+            result.map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
                     vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,

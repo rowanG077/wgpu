@@ -113,6 +113,9 @@ pub trait DynShaderModule: DynResource + fmt::Debug {}
 pub trait DynSurfaceTexture:
     DynResource + core::borrow::Borrow<dyn DynTexture> + fmt::Debug
 {
+    fn presentation_feedback(&self) -> Option<&wgt::PresentationFeedback> {
+        None
+    }
 }
 pub trait DynTexture: DynResource + fmt::Debug {}
 pub trait DynTextureView: DynResource + fmt::Debug {}

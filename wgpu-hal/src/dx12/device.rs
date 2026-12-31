@@ -498,6 +498,7 @@ impl super::Device {
                 format.theoretical_memory_footprint(size),
             ),
             plane_slice_override: None,
+            feedback: None,
             _drop_guard: crate::DropGuard::from_option(drop_callback),
         }
     }
@@ -637,6 +638,7 @@ impl crate::Device for super::Device {
             sample_count: desc.sample_count,
             allocation,
             plane_slice_override: None,
+            feedback: None,
             _drop_guard: None,
         })
     }

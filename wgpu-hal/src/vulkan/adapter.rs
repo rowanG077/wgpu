@@ -133,6 +133,9 @@ mod ray_tracing_invocation_reorder {
 /// [`Instance::expose_adapter`]: super::Instance::expose_adapter
 #[derive(Debug, Default)]
 pub struct PhysicalDeviceFeatures {
+    #[cfg(vulkan_feedback)]
+    presentation: Option<super::timing::Features>,
+
     /// Basic Vulkan 1.0 features.
     core: vk::PhysicalDeviceFeatures,
 
@@ -256,6 +259,12 @@ impl PhysicalDeviceFeatures {
         mut info: vk::DeviceCreateInfo<'a>,
     ) -> vk::DeviceCreateInfo<'a> {
         info = info.enabled_features(&self.core);
+        #[cfg(vulkan_feedback)]
+        if let Some(features) = &mut self.presentation {
+            info = info
+                .push_next(&mut features.timing)
+                .push_next(&mut features.id);
+        }
         if let Some(ref mut feature) = self.descriptor_indexing {
             info = info.push_next(feature);
         }
@@ -393,6 +402,12 @@ impl PhysicalDeviceFeatures {
             requested_features.intersects(wgt::Features::PARTIALLY_BOUND_BINDING_ARRAY);
 
         Self {
+            #[cfg(vulkan_feedback)]
+            presentation: phd_features
+                .presentation
+                .as_ref()
+                .filter(|f| f.supported())
+                .map(|_| super::timing::Features::enabled()),
             // vk::PhysicalDeviceFeatures is a struct composed of Bool32's while
             // Features is a bitfield so we need to map everything manually
             core: vk::PhysicalDeviceFeatures::default()
@@ -2261,6 +2276,21 @@ impl super::InstanceShared {
             let core = vk::PhysicalDeviceFeatures::default();
             let mut features2 = vk::PhysicalDeviceFeatures2KHR::default().features(core);
 
+            #[cfg(vulkan_feedback)]
+            if self
+                .flags
+                .contains(wgt::InstanceFlags::PRESENTATION_FEEDBACK)
+                && self
+                    .extensions
+                    .contains(&khr::get_surface_capabilities2::NAME)
+                && super::timing::REQUIRED
+                    .iter()
+                    .all(|e| capabilities.supports_extension(e))
+            {
+                let p = features.presentation.insert(Default::default());
+                features2 = features2.push_next(&mut p.timing).push_next(&mut p.id);
+            }
+
             // `VK_KHR_multiview` is promoted to 1.1
             if capabilities.device_api_version >= vk::API_VERSION_1_1
                 || capabilities.supports_extension(khr::multiview::NAME)
@@ -2893,11 +2923,19 @@ impl super::Adapter {
     }
 
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {
-        let (supported_extensions, unsupported_extensions) = self
-            .phd_capabilities
-            .get_required_extensions(features)
-            .iter()
-            .partition::<Vec<&CStr>, _>(|&&extension| {
+        #[cfg_attr(not(vulkan_feedback), allow(unused_mut))]
+        let mut required = self.phd_capabilities.get_required_extensions(features);
+        #[cfg(vulkan_feedback)]
+        if self
+            .phd_features
+            .presentation
+            .as_ref()
+            .is_some_and(|p| p.supported())
+        {
+            required.extend(super::timing::REQUIRED);
+        }
+        let (supported_extensions, unsupported_extensions) =
+            required.iter().partition::<Vec<&CStr>, _>(|&&extension| {
                 self.phd_capabilities.supports_extension(extension)
             });
 
@@ -3659,10 +3697,12 @@ impl crate::Adapter for super::Adapter {
     }
 
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {
-        // VK_GOOGLE_display_timing is the only way to get presentation
-        // timestamps on vulkan right now and it is only ever available
-        // on android and linux. This includes mac, but there's no alternative
-        // on mac, so this is fine.
+        #[cfg(windows)]
+        {
+            wgt::PresentationTimestamp(
+                crate::auxil::dxgi::time::PresentationTimer::Dxgi.get_timestamp_ns(),
+            )
+        }
         #[cfg(unix)]
         {
             let mut timespec = libc::timespec::default();
@@ -3674,7 +3714,7 @@ impl crate::Adapter for super::Adapter {
                 timespec.tv_sec as u128 * 1_000_000_000 + timespec.tv_nsec as u128,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             wgt::PresentationTimestamp::INVALID_TIMESTAMP
         }

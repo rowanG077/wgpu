@@ -36,6 +36,8 @@ mod pnext_chain;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
+#[cfg(vulkan_feedback)]
+mod timing;
 
 pub use adapter::PhysicalDeviceFeatures;
 pub use device::ImportTextureError;
@@ -353,6 +355,8 @@ impl Surface {
     ///
     /// - `chain` must point to a valid `pNext` chain of structs that can extend
     ///   [`vk::PresentInfoKHR`], whose extensions are enabled on the device.
+    /// - When `InstanceFlags::PRESENTATION_FEEDBACK` is active, the chain must not
+    ///   supply presentation IDs or timing queries. The swapchain owns these.
     /// - The chain must stay valid, and must not be read or written, until the next
     ///   presentation of this surface completes or the surface is reconfigured. Fields
     ///   the driver wrote during presentation may be read afterwards.
@@ -415,12 +419,19 @@ impl Surface {
 
 #[derive(Debug)]
 pub struct SurfaceTexture {
+    #[cfg(vulkan_feedback)]
+    feedback: Option<Box<wgt::PresentationFeedback>>,
     index: u32,
     texture: Texture,
     metadata: Box<dyn swapchain::SurfaceTextureMetadata>,
 }
 
-impl crate::DynSurfaceTexture for SurfaceTexture {}
+impl crate::DynSurfaceTexture for SurfaceTexture {
+    #[cfg(vulkan_feedback)]
+    fn presentation_feedback(&self) -> Option<&wgt::PresentationFeedback> {
+        self.feedback.as_deref()
+    }
+}
 
 impl Borrow<Texture> for SurfaceTexture {
     fn borrow(&self) -> &Texture {

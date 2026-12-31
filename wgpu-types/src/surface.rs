@@ -955,7 +955,11 @@ pub enum SurfaceStatus {
 ///     <td><a href="https://developer.apple.com/documentation/kernel/1462446-mach_absolute_time">mach_absolute_time</a></td>
 /// </tr>
 /// <tr>
-///     <td>VK_GOOGLE_display_timing</td>
+///     <td>VK_EXT_present_timing (Windows)</td>
+///     <td>QueryPerformanceCounter</td>
+/// </tr>
+/// <tr>
+///     <td>VK_GOOGLE_display_timing or VK_EXT_present_timing (Linux)</td>
 ///     <td><a href="https://linux.die.net/man/3/clock_gettime">clock_gettime(CLOCK_MONOTONIC)</a></td>
 /// </tr>
 /// </table>
@@ -964,6 +968,28 @@ pub struct PresentationTimestamp(
     /// Timestamp in nanoseconds.
     pub u128,
 );
+
+/// Presentation information available when a surface texture was acquired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentationFeedback {
+    /// Opaque identifier of the newly acquired frame. Identifiers need not be consecutive.
+    pub frame_id: u64,
+    /// Newly reported presentations of earlier frames on this surface.
+    /// The list can be empty, and some frames may never be reported.
+    pub presented: Vec<PresentedFrame>,
+    /// Fixed refresh interval, if known. This can change when a window moves between displays.
+    pub refresh_interval: Option<core::time::Duration>,
+}
+
+/// A previous frame reported as displayed by the presentation system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentedFrame {
+    /// The identifier from the frame's original [`PresentationFeedback`].
+    pub frame_id: u64,
+    /// Display time in the same clock domain as the adapter's presentation timestamp.
+    /// This can be an estimate, particularly on DXGI.
+    pub timestamp: PresentationTimestamp,
+}
 
 impl PresentationTimestamp {
     /// A timestamp that is invalid due to the platform not having a timestamp system.

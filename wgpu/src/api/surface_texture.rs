@@ -19,6 +19,21 @@ static_assertions::assert_impl_all!(SurfaceTexture: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(SurfaceTexture => .texture.inner);
 
 impl SurfaceTexture {
+    /// Returns a snapshot of presentation feedback collected at acquisition.
+    ///
+    /// Enable [`InstanceFlags::PRESENTATION_FEEDBACK`] to request this information.
+    /// Returns `None` if disabled or unavailable. Currently supported on some Vulkan
+    /// surfaces on Linux and Windows, and DXGI flip-model surfaces on Windows.
+    ///
+    /// Associate the current `frame_id` with an [`Adapter::get_presentation_timestamp`]
+    /// sample, then look for that ID in `presented` on later acquisitions. Keep
+    /// bounded history, as feedback can be delayed or lost. Clear it on reconfiguration.
+    /// Calling this method repeatedly on the same texture does not poll the driver.
+    #[must_use]
+    pub fn presentation_feedback(&self) -> Option<PresentationFeedback> {
+        self.texture.inner.presentation_feedback()
+    }
+
     #[cfg(custom)]
     /// Returns custom implementation of SurfaceTexture (if custom backend and is internally T)
     pub fn as_custom<T: crate::custom::SurfaceOutputDetailInterface>(&self) -> Option<&T> {

@@ -313,6 +313,9 @@ pub trait BufferInterface: CommonTraits {
     fn usage(&self) -> crate::BufferUsages;
 }
 pub trait TextureInterface: CommonTraits {
+    fn presentation_feedback(&self) -> Option<crate::PresentationFeedback> {
+        None
+    }
     fn create_view(&self, desc: &crate::TextureViewDescriptor<'_>) -> DispatchTextureView;
 
     fn destroy(&self);
