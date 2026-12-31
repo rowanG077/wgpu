@@ -35,6 +35,7 @@ structure!(Features, 1000208000, timing: u32, absolute: u32, relative: u32);
 structure!(IdFeatures, 1000479002, enabled: u32);
 structure!(Capabilities, 1000208008, timing: u32, absolute: u32, relative: u32, stages: u32);
 structure!(IdCapabilities, 1000479000, supported: u32);
+structure!(Calibration, 1000208009, swapchain: vk::SwapchainKHR, stage: u32, domain_id: u64);
 structure!(Properties, 1000208001, duration: u64, interval: u64);
 structure!(Domains, 1000208002, count: u32, domains: *mut i32, ids: *mut u64);
 structure!(PresentId, 1000479001, count: u32, ids: *const u64);

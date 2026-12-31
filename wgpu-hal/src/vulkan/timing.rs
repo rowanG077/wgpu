@@ -113,7 +113,7 @@ pub(super) const FLAGS: vk::SwapchainCreateFlagsKHR =
     vk::SwapchainCreateFlagsKHR::from_raw(ffi::CREATE_ID | ffi::CREATE_TIMING);
 
 /// Timing data for an acquired Vulkan swapchain image, in nanoseconds.
-/// Targets and reports use the same domain, which may be stage-local.
+/// Targets and reports use CLOCK_MONOTONIC, independent of the swapchain clock.
 #[derive(Debug)]
 pub struct PresentationTiming {
     /// First requested ID in the current swapchain time domain, or zero before its first request.
@@ -125,8 +125,7 @@ pub struct PresentationTiming {
     pub variable_refresh: bool,
     /// Whether this swapchain accepts absolute presentation targets.
     pub can_target: bool,
-    /// When true, use only differences between timestamps in this domain.
-    pub stage_local: bool,
+    host_offset: i128,
     request: Mutex<(u64, u64)>,
 }
 
@@ -139,7 +138,12 @@ impl PresentationTiming {
     /// Request feedback for this image. IDs must strictly increase on this swapchain.
     /// A zero target leaves scheduling to the compositor.
     pub fn request(&self, id: u64, target_ns: u64) {
-        *self.request.lock() = (id, if self.can_target { target_ns } else { 0 });
+        let target = if self.can_target && target_ns != 0 {
+            u64::try_from(i128::from(target_ns) - self.host_offset).unwrap_or(0)
+        } else {
+            0
+        };
+        *self.request.lock() = (id, target);
     }
 }
 
@@ -147,10 +151,12 @@ struct Domain {
     clock: i32,
     id: u64,
     counter: u64,
+    calibrate: Option<vk::PFN_vkGetCalibratedTimestampsKHR>,
 }
 
 impl Domain {
-    fn query(get: ffi::GetDomains, dev: vk::Device, raw: vk::SwapchainKHR) -> Option<Self> {
+    fn query(get: ffi::GetDomains, device: &DeviceShared, raw: vk::SwapchainKHR) -> Option<Self> {
+        let dev = device.raw.handle();
         let mut clocks = [-1; 8];
         let mut ids = [0; 8];
         let mut out = ffi::Domains {
@@ -168,11 +174,68 @@ impl Domain {
             .iter()
             .position(|&d| d == ffi::CLOCK_MONOTONIC)
             .or_else(|| clocks.iter().position(|&d| d == ffi::STAGE_LOCAL))?;
+        let clock = clocks[index];
+        let calibrate = if clock == ffi::STAGE_LOCAL {
+            let inst = &device.instance;
+            let api = khr::calibrated_timestamps::Instance::new(&inst.entry, &inst.raw);
+            // SAFETY: VK_KHR_calibrated_timestamps is enabled with timing.
+            let supported = unsafe {
+                api.get_physical_device_calibrateable_time_domains(device.physical_device)
+            }
+            .ok()?;
+            if !supported.contains(&vk::TimeDomainKHR::CLOCK_MONOTONIC)
+                || !supported.contains(&vk::TimeDomainKHR::from_raw(clock))
+            {
+                return None;
+            }
+            let api = khr::calibrated_timestamps::Device::new(&inst.raw, &device.raw);
+            Some(api.fp().get_calibrated_timestamps_khr)
+        } else {
+            None
+        };
         Some(Self {
-            clock: clocks[index],
+            clock,
             id: ids[index],
             counter,
+            calibrate,
         })
+    }
+
+    fn host_offset(&self, dev: vk::Device, raw: vk::SwapchainKHR) -> Option<i128> {
+        let Some(calibrate) = self.calibrate else {
+            return Some(0);
+        };
+        let stage = ffi::Calibration {
+            swapchain: raw,
+            stage: ffi::FIRST_PIXEL_OUT,
+            domain_id: self.id,
+            ..Default::default()
+        };
+        let queries = [
+            vk::CalibratedTimestampInfoKHR::default()
+                .time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+            vk::CalibratedTimestampInfoKHR {
+                p_next: ptr::from_ref(&stage).cast(),
+                time_domain: vk::TimeDomainKHR::from_raw(self.clock),
+                ..Default::default()
+            },
+        ];
+        let mut stamps = [0; 2];
+        let mut deviation = 0;
+        // SAFETY: both domains were advertised, and stage belongs to this swapchain.
+        unsafe {
+            calibrate(
+                dev,
+                2,
+                queries.as_ptr(),
+                stamps.as_mut_ptr(),
+                &mut deviation,
+            )
+        }
+        .result()
+        .ok()?;
+        let [host, local] = stamps;
+        (local != 0 && deviation < 1_000_000).then_some(i128::from(host) - i128::from(local))
     }
 }
 
@@ -214,7 +277,7 @@ impl Timing {
         let get_results = load!(c"vkGetPastPresentationTimingEXT", ffi::GetResults);
         unsafe { set_size(dev, raw, SLOTS) }.result().ok()?;
         Some(Self {
-            domain: Domain::query(domains, dev, raw)?,
+            domain: Domain::query(domains, device, raw)?,
             get_domains: domains,
             get_results,
             get_properties,
@@ -229,14 +292,16 @@ impl Timing {
 
     pub(super) fn acquire(
         &mut self,
-        dev: vk::Device,
+        device: &DeviceShared,
         raw: vk::SwapchainKHR,
     ) -> Option<Box<PresentationTiming>> {
+        let dev = device.raw.handle();
         if self.disabled {
             return None;
         }
         let mut presented = ArrayVec::new();
         let mut refresh_ns = 0;
+        let mut host_offset = None;
         if self.pending != 0 {
             let mut props = ffi::Properties::default();
             let result = unsafe { (self.get_properties)(dev, raw, &mut props, ptr::null_mut()) };
@@ -271,7 +336,7 @@ impl Timing {
             }
             if results.domains_counter != self.domain.counter {
                 // A window can move to another display without replacing its swapchain.
-                let Some(domain) = Domain::query(self.get_domains, dev, raw) else {
+                let Some(domain) = Domain::query(self.get_domains, device, raw) else {
                     self.disabled = true;
                     return None;
                 };
@@ -295,14 +360,20 @@ impl Timing {
                     presented.push((record.id, stage.time));
                 }
             }
+            // Complete the queue accounting even if this clock sample is unavailable.
+            let offset = self.domain.host_offset(dev, raw)?;
+            for (_, stamp) in &mut presented {
+                *stamp = u64::try_from(i128::from(*stamp) + offset).ok()?;
+            }
+            host_offset = Some(offset);
         }
         Some(Box::new(PresentationTiming {
             first_id: self.first_id,
             presented,
             refresh_ns,
             variable_refresh: self.variable_refresh,
-            can_target: self.can_target,
-            stage_local: self.domain.clock == ffi::STAGE_LOCAL,
+            can_target: self.can_target && host_offset.is_some(),
+            host_offset: host_offset.unwrap_or(0),
             request: Mutex::new((0, 0)),
         }))
     }

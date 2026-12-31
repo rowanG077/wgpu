@@ -550,7 +550,7 @@ impl Swapchain for NativeSwapchain {
                 timing: self
                     .timing
                     .as_mut()
-                    .and_then(|clock| clock.acquire(self.device.raw.handle(), self.raw)),
+                    .and_then(|clock| clock.acquire(&self.device, self.raw)),
                 raw: self.images[index as usize],
                 drop_guard: None,
                 memory: crate::vulkan::TextureMemory::External,
