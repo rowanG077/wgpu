@@ -2391,7 +2391,7 @@ impl super::Instance {
         let alignments = phd_capabilities.to_hal_alignments(has_robust_buffer_access2);
 
         let private_caps = super::PrivateCapabilities {
-            #[cfg(target_os = "linux")]
+            #[cfg(present_timing)]
             present_timing: super::timing::capabilities(&self.shared, phd, &phd_capabilities),
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
@@ -3012,9 +3012,9 @@ impl super::Adapter {
 
         let mut pre_info = vk::DeviceCreateInfo::default();
 
-        #[cfg(target_os = "linux")]
+        #[cfg(present_timing)]
         let mut timing = super::timing::Enable::default();
-        #[cfg(target_os = "linux")]
+        #[cfg(present_timing)]
         if callback.is_none() {
             timing.configure(self, &mut enabled_extensions, &mut pre_info);
         }
@@ -3224,10 +3224,12 @@ impl crate::Adapter for super::Adapter {
     }
 
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {
-        // VK_GOOGLE_display_timing is the only way to get presentation
-        // timestamps on vulkan right now and it is only ever available
-        // on android and linux. This includes mac, but there's no alternative
-        // on mac, so this is fine.
+        #[cfg(windows)]
+        {
+            wgt::PresentationTimestamp(
+                crate::auxil::dxgi::time::PresentationTimer::Dxgi.get_timestamp_ns(),
+            )
+        }
         #[cfg(unix)]
         {
             let mut timespec = libc::timespec::default();
@@ -3239,7 +3241,7 @@ impl crate::Adapter for super::Adapter {
                 timespec.tv_sec as u128 * 1_000_000_000 + timespec.tv_nsec as u128,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             wgt::PresentationTimestamp::INVALID_TIMESTAMP
         }

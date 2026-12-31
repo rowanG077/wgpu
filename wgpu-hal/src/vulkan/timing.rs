@@ -7,7 +7,7 @@ use ash::{khr, vk};
 use core::{ffi::CStr, ptr};
 use parking_lot::Mutex;
 
-use super::{Adapter, DeviceShared};
+use super::{Adapter, DeviceShared, PresentationTiming};
 
 const TIMING: &CStr = c"VK_EXT_present_timing";
 const REQUIRED: [&CStr; 3] = [
@@ -16,6 +16,10 @@ const REQUIRED: [&CStr; 3] = [
     c"VK_KHR_calibrated_timestamps",
 ];
 const SLOTS: u32 = 64;
+#[cfg(windows)]
+const HOST_CLOCK: vk::TimeDomainKHR = vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER;
+#[cfg(target_os = "linux")]
+const HOST_CLOCK: vk::TimeDomainKHR = vk::TimeDomainKHR::CLOCK_MONOTONIC;
 
 #[derive(Default)]
 pub(super) struct Enable {
@@ -29,9 +33,7 @@ pub(super) fn capabilities(
     device: vk::PhysicalDevice,
     properties: &super::adapter::PhysicalDeviceProperties,
 ) -> Option<bool> {
-    if !instance
-        .flags
-        .contains(wgt::InstanceFlags::VULKAN_PRESENT_TIMING)
+    if !instance.flags.contains(wgt::InstanceFlags::PRESENT_TIMING)
         || instance.instance_api_version < vk::API_VERSION_1_1
         || !instance
             .extensions
@@ -112,41 +114,6 @@ pub(super) fn support(device: &DeviceShared, surface: vk::SurfaceKHR) -> Option<
 pub(super) const FLAGS: vk::SwapchainCreateFlagsKHR =
     vk::SwapchainCreateFlagsKHR::from_raw(ffi::CREATE_ID | ffi::CREATE_TIMING);
 
-/// Timing data for an acquired Vulkan swapchain image, in nanoseconds.
-/// Targets and reports use CLOCK_MONOTONIC, independent of the swapchain clock.
-#[derive(Debug)]
-pub struct PresentationTiming {
-    /// First requested ID in the current swapchain time domain, or zero before its first request.
-    pub first_id: u64,
-    presented: ArrayVec<(u64, u64), 8>,
-    /// Refresh duration in nanoseconds (minimum for VRR), or zero when unknown.
-    pub refresh_ns: u64,
-    /// True when Vulkan reports that the surface is currently using variable refresh.
-    pub variable_refresh: bool,
-    /// Whether this swapchain accepts absolute presentation targets.
-    pub can_target: bool,
-    host_offset: i128,
-    request: Mutex<(u64, u64)>,
-}
-
-impl PresentationTiming {
-    /// Completed, non-discarded (ID, timestamp) pairs in presentation order.
-    pub fn presented(&self) -> &[(u64, u64)] {
-        &self.presented
-    }
-
-    /// Request feedback for this image. IDs must strictly increase on this swapchain.
-    /// A zero target leaves scheduling to the compositor.
-    pub fn request(&self, id: u64, target_ns: u64) {
-        let target = if self.can_target && target_ns != 0 {
-            u64::try_from(i128::from(target_ns) - self.host_offset).unwrap_or(0)
-        } else {
-            0
-        };
-        *self.request.lock() = (id, target);
-    }
-}
-
 struct Domain {
     clock: i32,
     id: u64,
@@ -172,7 +139,7 @@ impl Domain {
             .ok()?;
         let index = clocks
             .iter()
-            .position(|&d| d == ffi::CLOCK_MONOTONIC)
+            .position(|&d| d == HOST_CLOCK.as_raw())
             .or_else(|| clocks.iter().position(|&d| d == ffi::STAGE_LOCAL))?;
         let clock = clocks[index];
         let calibrate = if clock == ffi::STAGE_LOCAL {
@@ -183,7 +150,7 @@ impl Domain {
                 api.get_physical_device_calibrateable_time_domains(device.physical_device)
             }
             .ok()?;
-            if !supported.contains(&vk::TimeDomainKHR::CLOCK_MONOTONIC)
+            if !supported.contains(&HOST_CLOCK)
                 || !supported.contains(&vk::TimeDomainKHR::from_raw(clock))
             {
                 return None;
@@ -212,8 +179,7 @@ impl Domain {
             ..Default::default()
         };
         let queries = [
-            vk::CalibratedTimestampInfoKHR::default()
-                .time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+            vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_CLOCK),
             vk::CalibratedTimestampInfoKHR {
                 p_next: ptr::from_ref(&stage).cast(),
                 time_domain: vk::TimeDomainKHR::from_raw(self.clock),
@@ -235,6 +201,9 @@ impl Domain {
         .result()
         .ok()?;
         let [host, local] = stamps;
+        // Only the calibration API returns raw QPC ticks. Present times are in nanoseconds.
+        #[cfg(windows)]
+        let host = crate::auxil::dxgi::time::qpc_ns(host) as u64;
         (local != 0 && deviation < 1_000_000).then_some(i128::from(host) - i128::from(local))
     }
 }

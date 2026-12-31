@@ -237,8 +237,8 @@ impl super::Instance {
         // VK_KHR_surface
         extensions.push(khr::surface::NAME);
 
-        #[cfg(target_os = "linux")]
-        if flags.contains(wgt::InstanceFlags::VULKAN_PRESENT_TIMING) {
+        #[cfg(present_timing)]
+        if flags.contains(wgt::InstanceFlags::PRESENT_TIMING) {
             extensions.push(khr::get_surface_capabilities2::NAME);
         }
 

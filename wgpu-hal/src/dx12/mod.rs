@@ -89,10 +89,11 @@ mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
 mod suballocation;
+mod timing;
 mod types;
 mod view;
 
-use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::ToOwned as _, boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 
 use arrayvec::ArrayVec;
@@ -612,6 +613,7 @@ struct SwapChain {
     /// Handle is freed in [`Self::release_resources()`]
     waitable: Option<Foundation::HANDLE>,
     acquired_count: usize,
+    timing: Option<timing::Timing>,
     present_mode: wgt::PresentMode,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
@@ -1062,6 +1064,7 @@ impl crate::BufferBinding<'_, Buffer> {
 
 #[derive(Debug)]
 pub struct Texture {
+    timing: Option<Box<crate::PresentationTiming>>,
     resource: Direct3D12::ID3D12Resource,
     format: wgt::TextureFormat,
     dimension: wgt::TextureDimension,
@@ -1077,6 +1080,11 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Returns presentation feedback for a timing-enabled flip-model swapchain.
+    pub fn presentation_timing(&self) -> Option<&crate::PresentationTiming> {
+        self.timing.as_deref()
+    }
+
     pub unsafe fn raw_resource(&self) -> &Direct3D12::ID3D12Resource {
         &self.resource
     }
@@ -1699,6 +1707,13 @@ impl crate::Surface for Surface {
             resources,
             waitable,
             acquired_count: 0,
+            timing: (config.present_mode == wgt::PresentMode::Fifo
+                && device
+                    .shared
+                    .private_caps
+                    .instance_flags
+                    .contains(wgt::InstanceFlags::PRESENT_TIMING))
+            .then(timing::Timing::default),
             present_mode: config.present_mode,
             format: config.format,
             size: config.extent,
@@ -1744,6 +1759,7 @@ impl crate::Surface for Surface {
         sc.acquired_count += 1;
 
         let texture = Texture {
+            timing: sc.timing.as_mut().map(|t| t.acquire(&sc.raw)),
             resource: sc.resources[index].clone(),
             format: sc.format,
             dimension: wgt::TextureDimension::D2,
@@ -1823,7 +1839,7 @@ impl crate::Queue for Queue {
     unsafe fn present(
         &self,
         surface: &Surface,
-        _texture: Texture,
+        texture: Texture,
     ) -> Result<(), crate::SurfaceError> {
         let mut swapchain = surface.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
@@ -1838,9 +1854,11 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        unsafe { sc.raw.Present(interval, flags) }
-            .ok()
-            .into_device_result("Present")?;
+        let status = unsafe { sc.raw.Present(interval, flags) };
+        status.ok().into_device_result("Present")?;
+        if let (Some(timing), Some(frame)) = (&mut sc.timing, texture.timing) {
+            timing.presented(&sc.raw, &frame, status == Foundation::S_OK);
+        }
 
         Ok(())
     }

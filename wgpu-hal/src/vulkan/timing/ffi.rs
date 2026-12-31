@@ -7,7 +7,6 @@ pub const CREATE_TIMING: u32 = 0x200;
 pub const CREATE_ID: u32 = 0x40;
 pub const FIRST_PIXEL_OUT: u32 = 4;
 pub const NEAREST_REFRESH: u32 = 2;
-pub const CLOCK_MONOTONIC: i32 = 1;
 pub const STAGE_LOCAL: i32 = 1000208000;
 
 macro_rules! structure {

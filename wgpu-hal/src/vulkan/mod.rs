@@ -34,10 +34,10 @@ mod instance;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
-#[cfg(target_os = "linux")]
+#[cfg(present_timing)]
 mod timing;
-#[cfg(target_os = "linux")]
-pub use timing::PresentationTiming;
+#[cfg(present_timing)]
+use crate::PresentationTiming;
 
 pub use adapter::PhysicalDeviceFeatures;
 
@@ -343,7 +343,7 @@ struct RayTracingDeviceExtensionFunctions {
 /// device geometry, but affect the code paths taken internally.
 #[derive(Clone, Debug)]
 struct PrivateCapabilities {
-    #[cfg(target_os = "linux")]
+    #[cfg(present_timing)]
     present_timing: Option<bool>,
     image_view_usage: bool,
     timeline_semaphores: bool,
@@ -821,7 +821,7 @@ pub enum TextureMemory {
 
 #[derive(Debug)]
 pub struct Texture {
-    #[cfg(target_os = "linux")]
+    #[cfg(present_timing)]
     timing: Option<Box<PresentationTiming>>,
     raw: vk::Image,
     memory: TextureMemory,
@@ -838,7 +838,7 @@ impl crate::DynTexture for Texture {}
 
 impl Texture {
     /// Returns presentation feedback for a timing-enabled Vulkan surface texture.
-    #[cfg(target_os = "linux")]
+    #[cfg(present_timing)]
     pub fn presentation_timing(&self) -> Option<&PresentationTiming> {
         self.timing.as_deref()
     }

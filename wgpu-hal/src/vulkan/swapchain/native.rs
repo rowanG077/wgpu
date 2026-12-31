@@ -197,13 +197,13 @@ impl Surface for NativeSurface {
 
         let original_format = device.shared.private_caps.map_texture_format(config.format);
         let mut raw_flags = vk::SwapchainCreateFlagsKHR::empty();
-        #[cfg(target_os = "linux")]
+        #[cfg(present_timing)]
         let timing = if config.present_mode == wgt::PresentMode::Fifo {
             crate::vulkan::timing::support(&device.shared, self.raw)
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(present_timing)]
         if timing.is_some() {
             raw_flags |= crate::vulkan::timing::FLAGS;
         }
@@ -308,7 +308,7 @@ impl Surface for NativeSurface {
             acquire_semaphores,
             next_acquire_index: 0,
             present_semaphores,
-            #[cfg(target_os = "linux")]
+            #[cfg(present_timing)]
             timing: timing.and_then(|absolute| {
                 crate::vulkan::timing::Timing::new(&device.shared, raw, absolute)
             }),
@@ -379,7 +379,7 @@ pub(crate) struct NativeSwapchain {
     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
-    #[cfg(target_os = "linux")]
+    #[cfg(present_timing)]
     timing: Option<crate::vulkan::timing::Timing>,
 }
 
@@ -546,7 +546,7 @@ impl Swapchain for NativeSwapchain {
         let texture = crate::vulkan::SurfaceTexture {
             index,
             texture: crate::vulkan::Texture {
-                #[cfg(target_os = "linux")]
+                #[cfg(present_timing)]
                 timing: self
                     .timing
                     .as_mut()
@@ -636,14 +636,14 @@ impl Swapchain for NativeSwapchain {
             let present = |info: &vk::PresentInfoKHR<'_>| unsafe {
                 self.functor.queue_present(queue.raw, info)
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(present_timing)]
             let result = match (&mut self.timing, texture.texture.presentation_timing()) {
                 (Some(timing), Some(frame)) if vk_info.p_next.is_null() => {
                     timing.queue(frame, &vk_info, present)
                 }
                 _ => present(&vk_info),
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(present_timing))]
             let result = present(&vk_info);
             result.map_err(|error| {
                 match error {

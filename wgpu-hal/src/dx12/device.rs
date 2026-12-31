@@ -482,6 +482,7 @@ impl super::Device {
                 format.theoretical_memory_footprint(size),
             ),
             plane_slice_override: None,
+            timing: None,
         }
     }
 
@@ -604,6 +605,7 @@ impl crate::Device for super::Device {
             sample_count: desc.sample_count,
             allocation,
             plane_slice_override: None,
+            timing: None,
         })
     }
 
